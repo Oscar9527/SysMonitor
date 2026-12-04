@@ -2,8 +2,15 @@ using System.Runtime.InteropServices;
 
 namespace SysMonitor.Services;
 
-internal sealed class CpuFrequencyReader
+internal sealed class CpuFrequencyReader : IDisposable
 {
+    private const uint PdhFmtDouble = 0x00000200;
+    private readonly object _gate = new();
+    private nint _pdhQuery;
+    private nint _perfCounter;
+    private bool _pdhInitAttempted;
+    private bool _disposed;
+
     internal double? ReadCurrentMhz()
     {
         if (!OperatingSystem.IsWindows())
@@ -49,14 +56,18 @@ internal sealed class CpuFrequencyReader
                 return null;
             }
 
+            var maxMhz = new uint[processorCount];
             var currentMhz = new uint[processorCount];
             for (int index = 0; index < processorCount; index++)
             {
                 IntPtr entry = IntPtr.Add(buffer, index * structureSize);
-                currentMhz[index] = Marshal.PtrToStructure<ProcessorPowerInformation>(entry).CurrentMhz;
+                ProcessorPowerInformation info = Marshal.PtrToStructure<ProcessorPowerInformation>(entry);
+                maxMhz[index] = info.MaxMhz;
+                currentMhz[index] = info.CurrentMhz;
             }
 
-            return AverageValidCurrentMhz(currentMhz);
+            double? perfPercent = ReadProcessorPerformancePercent();
+            return ComputeEffectiveMhz(maxMhz, currentMhz, perfPercent);
         }
         catch
         {
@@ -66,6 +77,22 @@ internal sealed class CpuFrequencyReader
         {
             Marshal.FreeHGlobal(buffer);
         }
+    }
+
+    internal static double? ComputeEffectiveMhz(
+        IEnumerable<uint> maxMhz,
+        IEnumerable<uint> currentMhz,
+        double? processorPerformancePercent)
+    {
+        if (processorPerformancePercent is double perf &&
+            double.IsFinite(perf) &&
+            perf is >= 1d and <= 1000d &&
+            AverageValidCurrentMhz(maxMhz) is double nominalBaseMhz)
+        {
+            return nominalBaseMhz * (perf / 100d);
+        }
+
+        return AverageValidCurrentMhz(currentMhz);
     }
 
     internal static double? AverageValidCurrentMhz(IEnumerable<uint> currentMhz)
@@ -86,6 +113,77 @@ internal sealed class CpuFrequencyReader
         return count == 0 ? null : sum / (double)count;
     }
 
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            if (_pdhQuery != nint.Zero)
+            {
+                _ = PdhCloseQuery(_pdhQuery);
+                _pdhQuery = nint.Zero;
+                _perfCounter = nint.Zero;
+            }
+        }
+    }
+
+    private double? ReadProcessorPerformancePercent()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            if (!_pdhInitAttempted)
+            {
+                _pdhInitAttempted = true;
+                if (PdhOpenQueryW(null, nint.Zero, out nint query) == 0 && query != nint.Zero)
+                {
+                    if (PdhAddEnglishCounterW(
+                            query,
+                            @"\Processor Information(_Total)\% Processor Performance",
+                            nint.Zero,
+                            out nint counter) == 0)
+                    {
+                        _pdhQuery = query;
+                        _perfCounter = counter;
+                        _ = PdhCollectQueryData(_pdhQuery);
+                        return null;
+                    }
+
+                    _ = PdhCloseQuery(query);
+                }
+            }
+
+            if (_pdhQuery == nint.Zero || _perfCounter == nint.Zero)
+            {
+                return null;
+            }
+
+            if (PdhCollectQueryData(_pdhQuery) != 0)
+            {
+                return null;
+            }
+
+            if (PdhGetFormattedCounterValue(_perfCounter, PdhFmtDouble, out _, out PdhFmtCounterValue val) != 0 ||
+                val.CStatus is not (0 or 1))
+            {
+                return null;
+            }
+
+            return double.IsFinite(val.DoubleValue) && val.DoubleValue is >= 1d and <= 1000d
+                ? val.DoubleValue
+                : null;
+        }
+    }
+
     private enum PowerInformationLevel
     {
         ProcessorInformation = 11,
@@ -102,6 +200,14 @@ internal sealed class CpuFrequencyReader
         internal uint CurrentIdleState;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PdhFmtCounterValue
+    {
+        internal uint CStatus;
+        internal uint Padding;
+        internal double DoubleValue;
+    }
+
     [DllImport("powrprof.dll")]
     private static extern uint CallNtPowerInformation(
         PowerInformationLevel informationLevel,
@@ -109,4 +215,23 @@ internal sealed class CpuFrequencyReader
         uint inputBufferSize,
         IntPtr outputBuffer,
         uint outputBufferSize);
+
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PdhOpenQueryW(string? szDataSource, nint dwUserData, out nint phQuery);
+
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PdhAddEnglishCounterW(nint hQuery, string szFullCounterPath, nint dwUserData, out nint phCounter);
+
+    [DllImport("pdh.dll")]
+    private static extern uint PdhCollectQueryData(nint hQuery);
+
+    [DllImport("pdh.dll")]
+    private static extern uint PdhCloseQuery(nint hQuery);
+
+    [DllImport("pdh.dll")]
+    private static extern uint PdhGetFormattedCounterValue(
+        nint hCounter,
+        uint dwFormat,
+        out uint lpdwType,
+        out PdhFmtCounterValue pValue);
 }

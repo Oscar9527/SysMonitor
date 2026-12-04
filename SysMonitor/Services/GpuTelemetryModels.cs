@@ -13,6 +13,8 @@ internal enum GpuVendor
 internal enum GpuTelemetrySource
 {
     NvidiaSmi,
+    AmdAdlx,
+    WindowsWddm,
     LibreHardwareMonitor,
 }
 

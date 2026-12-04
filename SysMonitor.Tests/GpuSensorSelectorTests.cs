@@ -148,4 +148,37 @@ public sealed class GpuSensorSelectorTests
         Assert.Equal(2100, selected.CoreClockMhz);
         Assert.Equal(1750, selected.MemoryClockMhz);
     }
+
+    [Fact]
+    public void AmdFallsBackToD3dLoadWhenCoreLoadMissing()
+    {
+        GpuSensorSelection selected = GpuSensorSelector.Select(
+            GpuVendor.Amd,
+            new[]
+            {
+                new GpuSensorReading("GPU Controller", GpuSensorKind.Load, 80),
+                new GpuSensorReading("D3D 3D", GpuSensorKind.Load, 42.5),
+                new GpuSensorReading("D3D Copy", GpuSensorKind.Load, 15),
+            });
+
+        Assert.Equal(42.5, selected.UsagePercent);
+    }
+
+    [Fact]
+    public void AmdPowerPrefersPackageOrPptOverMinorRailsAndSupportsD3dTotalFallback()
+    {
+        GpuSensorSelection selected = GpuSensorSelector.Select(
+            GpuVendor.Amd,
+            new[]
+            {
+                new GpuSensorReading("GPU SoC", GpuSensorKind.Power, 12.5),
+                new GpuSensorReading("GPU PPT", GpuSensorKind.Power, 185.4),
+                new GpuSensorReading("D3D Dedicated Memory Total", GpuSensorKind.SmallData, 16384),
+                new GpuSensorReading("D3D Dedicated Memory Used", GpuSensorKind.SmallData, 4096),
+            });
+
+        Assert.Equal(185.4, selected.PowerWatts);
+        Assert.Equal(4096L * 1024 * 1024, selected.DedicatedMemoryUsedBytes);
+        Assert.Equal(16384L * 1024 * 1024, selected.DedicatedMemoryTotalBytes);
+    }
 }

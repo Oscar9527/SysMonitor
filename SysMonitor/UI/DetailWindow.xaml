@@ -210,11 +210,12 @@
             <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
                 <StackPanel Margin="12,10,12,12">
                     <!-- 1. CPU Card -->
-                    <Border Height="128" Margin="0,0,0,9" Style="{StaticResource CardStyle}">
+                    <Border MinHeight="128" Margin="0,0,0,9" Style="{StaticResource CardStyle}">
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="38" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
                             <Grid Margin="0,0,0,6">
                                 <Grid.ColumnDefinitions>
@@ -237,6 +238,12 @@
                                                     Fill="{DynamicResource CpuMetricSoftBrush}"
                                                     GridLine="{DynamicResource AppSeparatorBrush}"
                                                     SnapsToDevicePixels="True" />
+                            <Button x:Name="CpuPawnIoHintButton" Grid.Row="2" Margin="0,6,0,0" Padding="8,4"
+                                    HorizontalAlignment="Left" Visibility="Collapsed" Cursor="Hand"
+                                    Background="{DynamicResource CpuMetricSoftBrush}"
+                                    Foreground="{DynamicResource AppAccentBrush}"
+                                    BorderThickness="0" FontSize="11"
+                                    Click="CpuPawnIoHintButton_Click" />
                         </Grid>
                     </Border>
 

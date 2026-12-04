@@ -1,6 +1,6 @@
 # Third-party notices
 
-SysMonitor bundles LibreHardwareMonitorLib 0.9.4 under the Mozilla Public License 2.0. It is packaged into the portable executable and is used only when the user opts into compatibility hardware sensors. Game-safe sessions do not construct or start this provider.
+SysMonitor bundles LibreHardwareMonitorLib 0.9.6 under the Mozilla Public License 2.0. It is packaged into the portable executable and is used for CPU sensors and optional compatibility GPU sensors. Game-safe sessions keep LibreHardwareMonitor GPU compatibility providers disabled. On Windows 11 and modern AMD/Intel CPUs, LibreHardwareMonitor 0.9.6 uses the separately installed signed PawnIO driver (https://pawnio.eu/) when low-level sensor access is required.
 
 Project: https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
 License: https://www.mozilla.org/MPL/2.0/

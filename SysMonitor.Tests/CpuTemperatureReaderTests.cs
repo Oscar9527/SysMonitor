@@ -134,6 +134,38 @@ public sealed class CpuTemperatureReaderTests
         Assert.Equal(1, Volatile.Read(ref maximumConcurrentOpens));
     }
 
+    [Fact]
+    public void OpenFailureWhenPawnIoMissing_ReportsPawnIoMissingAndRetryingRecovers()
+    {
+        bool pawnIoInstalled = false;
+        int openCount = 0;
+        var availabilityEvents = new List<CpuTemperatureAvailability>();
+        using var reader = new CpuTemperatureReader(
+            _ => new Computer(),
+            _ =>
+            {
+                Interlocked.Increment(ref openCount);
+                throw new UnauthorizedAccessException("Driver missing");
+            },
+            allowElevatedHelper: true,
+            isPawnIoInstalled: () => pawnIoInstalled);
+        reader.AvailabilityChanged += (_, availability) => availabilityEvents.Add(availability);
+
+        reader.Start();
+        Assert.True(SpinWait.SpinUntil(
+            () => reader.Availability == CpuTemperatureAvailability.PawnIoMissing && !reader.OpenInProgress,
+            TimeSpan.FromSeconds(2)));
+        Assert.False(reader.HelperLaunchInProgress);
+        Assert.Contains(CpuTemperatureAvailability.PawnIoMissing, availabilityEvents);
+
+        int countBeforeRetry = Volatile.Read(ref openCount);
+        pawnIoInstalled = true;
+        reader.RetryNow();
+        Assert.True(SpinWait.SpinUntil(
+            () => Volatile.Read(ref openCount) > countBeforeRetry && !reader.OpenInProgress,
+            TimeSpan.FromSeconds(2)));
+    }
+
     private static class InterlockedExtensions
     {
         internal static void Max(ref int target, int value)

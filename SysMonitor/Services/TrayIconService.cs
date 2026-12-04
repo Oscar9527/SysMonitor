@@ -36,6 +36,7 @@ public sealed class TrayIconService : IDisposable
     private readonly Forms.ToolStripMenuItem _gameOverlayCenterItem;
     private readonly Forms.ToolStripMenuItem _gameOverlayRightItem;
     private readonly Forms.ToolStripMenuItem _appearanceItem;
+    private readonly Forms.ToolStripMenuItem _pawnIoSetupItem;
     private readonly Forms.ToolStripMenuItem _gameSafeModeItem;
     private readonly Forms.ToolStripMenuItem _pinItem;
     private readonly Forms.ToolStripMenuItem _startupItem;
@@ -121,6 +122,9 @@ public sealed class TrayIconService : IDisposable
         _appearanceItem = new Forms.ToolStripMenuItem();
         _appearanceItem.Click += OnAppearanceItemClick;
 
+        _pawnIoSetupItem = new Forms.ToolStripMenuItem { Visible = false };
+        _pawnIoSetupItem.Click += OnPawnIoSetupItemClick;
+
         _gameSafeModeItem = new Forms.ToolStripMenuItem { CheckOnClick = true, Checked = true };
         _gameSafeModeItem.CheckedChanged += OnGameSafeModeCheckedChanged;
 
@@ -149,6 +153,7 @@ public sealed class TrayIconService : IDisposable
             _gameOverlayItem,
             _gameOverlaySettingsItem,
             _appearanceItem,
+            _pawnIoSetupItem,
             new Forms.ToolStripSeparator(),
             _gameSafeModeItem,
             _pinItem,
@@ -180,6 +185,7 @@ public sealed class TrayIconService : IDisposable
     public event EventHandler? GameOverlayAppearanceRequested;
     public event EventHandler? GameOverlayConfigurationRequested;
     public event EventHandler? AppearanceSettingsRequested;
+    public event EventHandler? PawnIoSetupRequested;
     public event Action<bool>? GameSafeModeChangeRequested;
     public event Action<bool>? PinToggled;
     public event Action<bool>? StartupToggled;
@@ -259,6 +265,12 @@ public sealed class TrayIconService : IDisposable
         SetCheckedWithoutNotification(_gameSafeModeItem, enabled);
     }
 
+    public void SetPawnIoMissing(bool missing)
+    {
+        ThrowIfDisposed();
+        _pawnIoSetupItem.Visible = missing;
+    }
+
     public void ShowGameSafeModeRestartRequired()
     {
         ThrowIfDisposed();
@@ -334,6 +346,7 @@ public sealed class TrayIconService : IDisposable
         _gameOverlayAppearanceItem.Click -= OnGameOverlayAppearanceItemClick;
         _gameOverlayConfigurationItem.Click -= OnGameOverlayConfigurationItemClick;
         _appearanceItem.Click -= OnAppearanceItemClick;
+        _pawnIoSetupItem.Click -= OnPawnIoSetupItemClick;
         _gameSafeModeItem.CheckedChanged -= OnGameSafeModeCheckedChanged;
         _pinItem.CheckedChanged -= OnPinCheckedChanged;
         _startupItem.CheckedChanged -= OnStartupCheckedChanged;
@@ -381,6 +394,7 @@ public sealed class TrayIconService : IDisposable
         _gameOverlayCenterItem.Text = localization.GetString("TrayGameOverlayPositionCenter");
         _gameOverlayRightItem.Text = localization.GetString("TrayGameOverlayPositionRight");
         _appearanceItem.Text = localization.GetString("TrayAppearance");
+        _pawnIoSetupItem.Text = localization.GetString("TrayPawnIoSetup");
         _gameSafeModeItem.Text = localization.GetString("TrayGameSafeMode");
         _gameSafeModeItem.ToolTipText = localization.GetString("TrayGameSafeModeHelp");
         _pinItem.Text = localization.GetString("TrayPin");
@@ -498,6 +512,9 @@ public sealed class TrayIconService : IDisposable
 
     private void OnAppearanceItemClick(object? sender, EventArgs e) =>
         AppearanceSettingsRequested?.Invoke(this, EventArgs.Empty);
+
+    private void OnPawnIoSetupItemClick(object? sender, EventArgs e) =>
+        PawnIoSetupRequested?.Invoke(this, EventArgs.Empty);
 
     private void OnGameSafeModeCheckedChanged(object? sender, EventArgs e)
     {

@@ -16,6 +16,9 @@ public sealed class AppSettings
     /// </summary>
     public bool GameSafeMode { get; set; } = true;
 
+    /// <summary>Suppresses automatic startup prompt when PawnIO is missing for CPU temperature reading.</summary>
+    public bool PawnIoPromptDismissed { get; set; }
+
     /// <summary>Horizontal placement of the game overlay on the target monitor.</summary>
     public double GameOverlayHorizontalPositionPercent { get; set; } = 50d;
 

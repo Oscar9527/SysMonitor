@@ -194,4 +194,17 @@
   <data name="MetricMemoryCapacity" xml:space="preserve"><value>已用容量</value></data>
   <data name="TrayGameOverlayMetricCpuPower" xml:space="preserve"><value>CPU 功耗</value></data>
   <data name="TrayGameOverlayMetricGpuPower" xml:space="preserve"><value>GPU 功耗</value></data>
+  <data name="TrayPawnIoSetup" xml:space="preserve"><value>安装 PawnIO 驱动（读取 CPU 温度）…</value></data>
+  <data name="DetailCpuPawnIoHint" xml:space="preserve"><value>未检测到 PawnIO 驱动，无法读取 CPU 温度/功耗 · 点击安装引导</value></data>
+  <data name="PawnIoGuideTitle" xml:space="preserve"><value>安装 PawnIO 驱动</value></data>
+  <data name="PawnIoGuideHeadline" xml:space="preserve"><value>需要 PawnIO 驱动以读取 AMD / Win11 CPU 温度与功耗</value></data>
+  <data name="PawnIoGuideDescription" xml:space="preserve"><value>Windows 11 默认安全策略会拦截旧版 WinRing0 驱动，且新款 AMD Ryzen 处理器需要新版硬件访问驱动。LibreHardwareMonitor 0.9.6 使用数字签名的 PawnIO 驱动安全读取温度与功耗。</value></data>
+  <data name="PawnIoGuideInstallWinget" xml:space="preserve"><value>一键安装 (winget)</value></data>
+  <data name="PawnIoGuideOpenWebsite" xml:space="preserve"><value>打开官网 (pawnio.eu)</value></data>
+  <data name="PawnIoGuideRetry" xml:space="preserve"><value>已安装，立即检测</value></data>
+  <data name="PawnIoGuideDismiss" xml:space="preserve"><value>暂不提示</value></data>
+  <data name="PawnIoGuideStatusMissing" xml:space="preserve"><value>当前状态：未检测到 PawnIO 驱动</value></data>
+  <data name="PawnIoGuideStatusInstalled" xml:space="preserve"><value>当前状态：已检测到 PawnIO，正在重新读取传感器…</value></data>
+  <data name="PawnIoGuideWingetRunning" xml:space="preserve"><value>正在通过 winget 安装 PawnIO，请在弹出窗口确认授权…</value></data>
+  <data name="PawnIoGuideWingetFailed" xml:space="preserve"><value>无法启动或完成 winget 安装，请点击“打开官网”手动下载安装。</value></data>
 </root>

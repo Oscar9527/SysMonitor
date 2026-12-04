@@ -194,4 +194,17 @@
   <data name="MetricMemoryCapacity" xml:space="preserve"><value>Used Capacity (GB)</value></data>
   <data name="TrayGameOverlayMetricCpuPower" xml:space="preserve"><value>CPU Power</value></data>
   <data name="TrayGameOverlayMetricGpuPower" xml:space="preserve"><value>GPU Power</value></data>
+  <data name="TrayPawnIoSetup" xml:space="preserve"><value>Install PawnIO driver (CPU temp)…</value></data>
+  <data name="DetailCpuPawnIoHint" xml:space="preserve"><value>PawnIO driver missing for CPU temp/power · Click for setup</value></data>
+  <data name="PawnIoGuideTitle" xml:space="preserve"><value>PawnIO Driver Setup</value></data>
+  <data name="PawnIoGuideHeadline" xml:space="preserve"><value>PawnIO driver is required for AMD / Win11 CPU temperature and power</value></data>
+  <data name="PawnIoGuideDescription" xml:space="preserve"><value>Windows 11 blocks legacy WinRing0 drivers, and modern AMD Ryzen CPUs require LibreHardwareMonitor 0.9.6 with the signed PawnIO driver to read die temperature and package power.</value></data>
+  <data name="PawnIoGuideInstallWinget" xml:space="preserve"><value>Install via winget</value></data>
+  <data name="PawnIoGuideOpenWebsite" xml:space="preserve"><value>Open pawnio.eu</value></data>
+  <data name="PawnIoGuideRetry" xml:space="preserve"><value>Retry Detection</value></data>
+  <data name="PawnIoGuideDismiss" xml:space="preserve"><value>Don't remind me</value></data>
+  <data name="PawnIoGuideStatusMissing" xml:space="preserve"><value>Status: PawnIO driver not detected</value></data>
+  <data name="PawnIoGuideStatusInstalled" xml:space="preserve"><value>Status: PawnIO detected, retrying CPU sensor…</value></data>
+  <data name="PawnIoGuideWingetRunning" xml:space="preserve"><value>Installing PawnIO via winget; approve UAC prompt if shown…</value></data>
+  <data name="PawnIoGuideWingetFailed" xml:space="preserve"><value>winget installation did not complete. Please download PawnIO from pawnio.eu manually.</value></data>
 </root>

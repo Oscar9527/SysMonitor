@@ -34,11 +34,14 @@ internal static class GpuSensorSelector
         IEnumerable<GpuSensorReading> readings)
     {
         double? usage = null;
+        double? d3dUsage = null;
         double? temperature = null;
         double? memoryUsedMiB = null;
         double? memoryTotalMiB = null;
         double? memoryFreeMiB = null;
         double? d3dDedicatedUsedMiB = null;
+        double? d3dDedicatedTotalMiB = null;
+        double? d3dDedicatedFreeMiB = null;
         double? coreClockMhz = null;
         double? memoryClockMhz = null;
         double? powerWatts = null;
@@ -54,10 +57,23 @@ internal static class GpuSensorSelector
 
             switch (reading.Kind)
             {
-                case GpuSensorKind.Load when vendor is GpuVendor.Nvidia or GpuVendor.Amd:
+                case GpuSensorKind.Load when vendor == GpuVendor.Nvidia:
                     if (name == "GPU CORE" || name == "GPU CORE LOAD")
                     {
                         usage = Math.Clamp(value.Value, 0d, 100d);
+                    }
+
+                    break;
+
+                case GpuSensorKind.Load when vendor == GpuVendor.Amd:
+                    if (name == "GPU CORE" || name == "GPU CORE LOAD")
+                    {
+                        usage = Math.Clamp(value.Value, 0d, 100d);
+                    }
+                    else if (name.Contains("D3D", StringComparison.Ordinal))
+                    {
+                        double candidate = Math.Clamp(value.Value, 0d, 100d);
+                        d3dUsage = d3dUsage is null ? candidate : Math.Max(d3dUsage.Value, candidate);
                     }
 
                     break;
@@ -82,7 +98,12 @@ internal static class GpuSensorSelector
                 case GpuSensorKind.Power:
                     if (value is >= 0d and <= 2000d)
                     {
-                        if (name.Contains("PACKAGE") || name.Contains("BOARD") || name.Contains("TOTAL") || name == "GPU POWER" || name == "POWER")
+                        if (name.Contains("PACKAGE", StringComparison.Ordinal) ||
+                            name.Contains("BOARD", StringComparison.Ordinal) ||
+                            name.Contains("TOTAL", StringComparison.Ordinal) ||
+                            name.Contains("PPT", StringComparison.Ordinal) ||
+                            name == "GPU POWER" ||
+                            name == "POWER")
                         {
                             powerWatts = value;
                         }
@@ -116,6 +137,14 @@ internal static class GpuSensorSelector
                     {
                         d3dDedicatedUsedMiB = value;
                     }
+                    else if (name == "D3D DEDICATED MEMORY TOTAL")
+                    {
+                        d3dDedicatedTotalMiB = value;
+                    }
+                    else if (name == "D3D DEDICATED MEMORY FREE")
+                    {
+                        d3dDedicatedFreeMiB = value;
+                    }
 
                     break;
 
@@ -137,6 +166,10 @@ internal static class GpuSensorSelector
                     break;
             }
         }
+
+        usage ??= d3dUsage;
+        memoryTotalMiB ??= d3dDedicatedTotalMiB;
+        memoryFreeMiB ??= d3dDedicatedFreeMiB;
 
         if (memoryUsedMiB is null &&
             memoryTotalMiB is { } total &&

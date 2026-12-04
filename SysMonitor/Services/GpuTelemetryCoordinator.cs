@@ -6,11 +6,16 @@ namespace SysMonitor.Services;
 internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
 {
     private static readonly TimeSpan NvidiaSmiFreshness = TimeSpan.FromSeconds(2.5);
+    private static readonly TimeSpan AmdAdlxFreshness = TimeSpan.FromSeconds(3.0);
+    private static readonly TimeSpan WindowsWddmFreshness = TimeSpan.FromSeconds(3.0);
     private static readonly TimeSpan LibreHardwareMonitorFreshness = TimeSpan.FromSeconds(3.5);
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly object _readGate = new();
     private readonly IGpuTelemetryProvider _nvidiaSmi;
+    private readonly IGpuTelemetryProvider _amdAdlx;
+    private readonly IGpuTelemetryProvider _windowsWddm;
     private readonly IGpuTelemetryProvider _libreHardwareMonitor;
+    private readonly IGpuTelemetryProvider[] _providers;
     private readonly Dictionary<GpuTelemetrySource, GpuProviderCycle> _acceptedCycles = new();
     private string? _currentStableId;
     private string? _challengerStableId;
@@ -27,6 +32,8 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
     internal GpuTelemetryCoordinator(bool enableLibreHardwareMonitor)
         : this(
             new NvidiaSmiGpuProvider(),
+            new AmdAdlxGpuProvider(),
+            new WindowsWddmGpuProvider(),
             enableLibreHardwareMonitor
                 ? new LibreHardwareMonitorGpuProvider()
                 : DisabledGpuTelemetryProvider.Instance)
@@ -36,9 +43,25 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
     internal GpuTelemetryCoordinator(
         IGpuTelemetryProvider nvidiaSmi,
         IGpuTelemetryProvider libreHardwareMonitor)
+        : this(
+            nvidiaSmi,
+            DisabledGpuTelemetryProvider.Instance,
+            DisabledGpuTelemetryProvider.Instance,
+            libreHardwareMonitor)
+    {
+    }
+
+    internal GpuTelemetryCoordinator(
+        IGpuTelemetryProvider nvidiaSmi,
+        IGpuTelemetryProvider amdAdlx,
+        IGpuTelemetryProvider windowsWddm,
+        IGpuTelemetryProvider libreHardwareMonitor)
     {
         _nvidiaSmi = nvidiaSmi;
+        _amdAdlx = amdAdlx;
+        _windowsWddm = windowsWddm;
         _libreHardwareMonitor = libreHardwareMonitor;
+        _providers = [_nvidiaSmi, _amdAdlx, _windowsWddm, _libreHardwareMonitor];
     }
 
     internal async Task StartAsync(CancellationToken cancellationToken)
@@ -52,14 +75,28 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
                 return;
             }
 
-            await _nvidiaSmi.StartAsync(cancellationToken).ConfigureAwait(false);
+            var started = new List<IGpuTelemetryProvider>(_providers.Length);
             try
             {
-                await _libreHardwareMonitor.StartAsync(cancellationToken).ConfigureAwait(false);
+                foreach (IGpuTelemetryProvider provider in _providers)
+                {
+                    await provider.StartAsync(cancellationToken).ConfigureAwait(false);
+                    started.Add(provider);
+                }
             }
             catch
             {
-                await _nvidiaSmi.StopAsync().ConfigureAwait(false);
+                for (int index = started.Count - 1; index >= 0; index--)
+                {
+                    try
+                    {
+                        await started[index].StopAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
                 throw;
             }
 
@@ -91,19 +128,33 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
         GpuProviderSample? selected;
         lock (_readGate)
         {
-            AcceptNewest(_nvidiaSmi.LatestCycle);
-            AcceptNewest(_libreHardwareMonitor.LatestCycle);
+            foreach (IGpuTelemetryProvider provider in _providers)
+            {
+                AcceptNewest(provider.LatestCycle);
+            }
 
             GpuProviderCycle? nvidiaCycle = FreshCycle(
                 GpuTelemetrySource.NvidiaSmi,
                 nowTimestamp,
                 NvidiaSmiFreshness);
+            GpuProviderCycle? adlxCycle = FreshCycle(
+                GpuTelemetrySource.AmdAdlx,
+                nowTimestamp,
+                AmdAdlxFreshness);
+            GpuProviderCycle? wddmCycle = FreshCycle(
+                GpuTelemetrySource.WindowsWddm,
+                nowTimestamp,
+                WindowsWddmFreshness);
             GpuProviderCycle? lhmCycle = FreshCycle(
                 GpuTelemetrySource.LibreHardwareMonitor,
                 nowTimestamp,
                 LibreHardwareMonitorFreshness);
 
-            IReadOnlyList<GpuProviderSample> candidates = BuildCandidates(nvidiaCycle, lhmCycle);
+            IReadOnlyList<GpuProviderSample> candidates = BuildCandidates(
+                nvidiaCycle,
+                adlxCycle,
+                wddmCycle,
+                lhmCycle);
             selected = Select(candidates);
             if (selected is not null)
             {
@@ -145,13 +196,15 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
             }
             finally
             {
-                try
+                foreach (IGpuTelemetryProvider provider in _providers)
                 {
-                    await _nvidiaSmi.DisposeAsync().ConfigureAwait(false);
-                }
-                finally
-                {
-                    await _libreHardwareMonitor.DisposeAsync().ConfigureAwait(false);
+                    try
+                    {
+                        await provider.DisposeAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
                 }
             }
         }
@@ -170,24 +223,26 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
 
         try
         {
-            await _nvidiaSmi.StopAsync().ConfigureAwait(false);
+            foreach (IGpuTelemetryProvider provider in _providers)
+            {
+                try
+                {
+                    await provider.StopAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
         }
         finally
         {
-            try
+            lock (_readGate)
             {
-                await _libreHardwareMonitor.StopAsync().ConfigureAwait(false);
+                _acceptedCycles.Clear();
+                ResetSelection();
             }
-            finally
-            {
-                lock (_readGate)
-                {
-                    _acceptedCycles.Clear();
-                    ResetSelection();
-                }
 
-                _started = false;
-            }
+            _started = false;
         }
     }
 
@@ -231,37 +286,106 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
 
     private static IReadOnlyList<GpuProviderSample> BuildCandidates(
         GpuProviderCycle? nvidiaCycle,
+        GpuProviderCycle? adlxCycle,
+        GpuProviderCycle? wddmCycle,
         GpuProviderCycle? lhmCycle)
     {
         var candidates = new List<GpuProviderSample>();
         GpuProviderSample[] nvidiaSamples = nvidiaCycle?.Samples
             .Where(sample => sample.Vendor == GpuVendor.Nvidia)
             .ToArray() ?? Array.Empty<GpuProviderSample>();
+        GpuProviderSample[] adlxSamples = adlxCycle?.Samples
+            .Where(sample => sample.Vendor == GpuVendor.Amd)
+            .ToArray() ?? Array.Empty<GpuProviderSample>();
+        GpuProviderSample[] wddmSamples = wddmCycle?.Samples.ToArray() ??
+                                          Array.Empty<GpuProviderSample>();
         GpuProviderSample[] lhmSamples = lhmCycle?.Samples.ToArray() ??
                                          Array.Empty<GpuProviderSample>();
+
         bool nvidiaSmiOwnsNvidia = nvidiaSamples.Length > 0;
+        bool amdAdlxOwnsAmd = adlxSamples.Length > 0;
+        bool lhmHasNvidia = lhmSamples.Any(sample => sample.Vendor == GpuVendor.Nvidia);
+        bool lhmHasAmd = lhmSamples.Any(sample => sample.Vendor == GpuVendor.Amd);
+        bool lhmHasIntel = lhmSamples.Any(sample => sample.Vendor == GpuVendor.Intel);
 
         foreach (GpuProviderSample sample in nvidiaSamples)
         {
-            GpuProviderSample? exactMatch = lhmSamples
-                .Where(candidate => candidate.Vendor == GpuVendor.Nvidia)
-                .Where(candidate => HasExactComparableIdentity(sample, candidate))
-                .OrderBy(candidate => candidate.StableId, StringComparer.Ordinal)
-                .FirstOrDefault();
-            candidates.Add(exactMatch is null ? sample : FillMissing(sample, exactMatch));
+            GpuProviderSample merged = FillFromMatching(sample, nvidiaSamples, lhmSamples);
+            merged = FillFromMatching(merged, nvidiaSamples, wddmSamples);
+            candidates.Add(merged);
+        }
+
+        foreach (GpuProviderSample sample in adlxSamples)
+        {
+            GpuProviderSample merged = FillFromMatching(sample, adlxSamples, lhmSamples);
+            merged = FillFromMatching(merged, adlxSamples, wddmSamples);
+            candidates.Add(merged);
         }
 
         foreach (GpuProviderSample sample in lhmSamples)
         {
-            if (sample.Vendor == GpuVendor.Nvidia && nvidiaSmiOwnsNvidia)
+            if ((sample.Vendor == GpuVendor.Nvidia && nvidiaSmiOwnsNvidia) ||
+                (sample.Vendor == GpuVendor.Amd && amdAdlxOwnsAmd))
             {
                 continue;
             }
 
-            candidates.Add(sample);
+            candidates.Add(FillFromMatching(sample, lhmSamples, wddmSamples));
+        }
+
+        foreach (GpuProviderSample sample in wddmSamples)
+        {
+            bool ownedByVendorOrLhm = sample.Vendor switch
+            {
+                GpuVendor.Nvidia => nvidiaSmiOwnsNvidia || lhmHasNvidia,
+                GpuVendor.Amd => amdAdlxOwnsAmd || lhmHasAmd,
+                GpuVendor.Intel => lhmHasIntel,
+                _ => false,
+            };
+            if (!ownedByVendorOrLhm)
+            {
+                candidates.Add(sample);
+            }
         }
 
         return candidates;
+    }
+
+    private static GpuProviderSample FillFromMatching(
+        GpuProviderSample primary,
+        IReadOnlyList<GpuProviderSample> primaryGroup,
+        IReadOnlyList<GpuProviderSample> secondaries)
+    {
+        if (secondaries.Count == 0)
+        {
+            return primary;
+        }
+
+        GpuProviderSample? exactMatch = secondaries
+            .Where(candidate => candidate.Vendor == primary.Vendor)
+            .Where(candidate => HasExactComparableIdentity(primary, candidate))
+            .OrderBy(candidate => candidate.StableId, StringComparer.Ordinal)
+            .FirstOrDefault();
+
+        if (exactMatch is null && !string.IsNullOrWhiteSpace(primary.HardwareId))
+        {
+            int primaryHwCount = primaryGroup.Count(
+                item => item.Vendor == primary.Vendor && EqualPresent(item.HardwareId, primary.HardwareId));
+            if (primaryHwCount == 1)
+            {
+                GpuProviderSample[] hwMatches = secondaries
+                    .Where(candidate =>
+                        candidate.Vendor == primary.Vendor &&
+                        EqualPresent(candidate.HardwareId, primary.HardwareId))
+                    .ToArray();
+                if (hwMatches.Length == 1)
+                {
+                    exactMatch = hwMatches[0];
+                }
+            }
+        }
+
+        return exactMatch is null ? primary : FillMissing(primary, exactMatch);
     }
 
     private GpuProviderSample? Select(IReadOnlyList<GpuProviderSample> candidates)
@@ -335,7 +459,8 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
         GpuProviderSample second)
     {
         return EqualPresent(first.Uuid, second.Uuid) ||
-               EqualPresent(first.PciBusId, second.PciBusId);
+               EqualPresent(first.PciBusId, second.PciBusId) ||
+               EqualPresent(first.PnpDeviceId, second.PnpDeviceId);
     }
 
     private static bool EqualPresent(string? first, string? second) =>

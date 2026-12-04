@@ -43,6 +43,7 @@ public partial class DetailWindow : Window
     private bool _allowClose;
     private bool _closed;
     private bool _isPinned;
+    private bool _pawnIoMissing;
 
     public DetailWindow()
     {
@@ -77,6 +78,7 @@ public partial class DetailWindow : Window
 
     public event EventHandler? PinChanged;
     public event EventHandler? HideRequested;
+    public event EventHandler? PawnIoSetupRequested;
 
     internal static DetailWindowShowPolicy SelectShowPolicy(bool fromBand) =>
         new(
@@ -186,6 +188,7 @@ public partial class DetailWindow : Window
             snapshot.LogicalProcessorCount,
             snapshot.CpuTemperatureCelsius,
             snapshot.CpuPowerWatts);
+        UpdatePawnIoHintVisibility();
 
         UpdateMetric(snapshot.MemoryUsagePercent, _memoryBrush, MemoryValueText, MemoryProgress);
         MemoryDetailsText.Text = string.Format(
@@ -280,6 +283,7 @@ public partial class DetailWindow : Window
     {
         LocalizationService localization = LocalizationService.Current;
         ProcessorLabelText.Text = localization.GetString("DetailProcessor");
+        CpuPawnIoHintButton.Content = localization.GetString("DetailCpuPawnIoHint");
         MemoryLabelText.Text = localization.GetString("DetailMemory");
         GraphicsLabelText.Text = localization.GetString("DetailGraphics");
         DownloadLabelText.Text = localization.GetString("DetailDownload");
@@ -765,6 +769,32 @@ public partial class DetailWindow : Window
             }
         }
     }
+
+    internal void SetPawnIoMissing(bool missing)
+    {
+        if (_closed)
+        {
+            return;
+        }
+
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.InvokeAsync(() => SetPawnIoMissing(missing));
+            return;
+        }
+
+        _pawnIoMissing = missing;
+        UpdatePawnIoHintVisibility();
+    }
+
+    private void UpdatePawnIoHintVisibility()
+    {
+        bool showHint = _pawnIoMissing && !IsFinite(_latestSnapshot.CpuTemperatureCelsius);
+        CpuPawnIoHintButton.Visibility = showHint ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void CpuPawnIoHintButton_Click(object sender, RoutedEventArgs e) =>
+        PawnIoSetupRequested?.Invoke(this, EventArgs.Empty);
 
     private void PinButton_Click(object sender, RoutedEventArgs e) => SetPinned(!_isPinned);
 

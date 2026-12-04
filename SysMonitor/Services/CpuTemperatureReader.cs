@@ -2,10 +2,21 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using LibreHardwareMonitor.Hardware;
+using LibreHardwareMonitor.PawnIo;
 
 namespace SysMonitor.Services;
+
+internal enum CpuTemperatureAvailability
+{
+    Unknown,
+    Available,
+    PawnIoMissing,
+    Unavailable,
+}
 
 /// <summary>
 /// Keeps a CPU-only LibreHardwareMonitor session open and reads the physical
@@ -23,6 +34,7 @@ internal sealed class CpuTemperatureReader : IDisposable
     private readonly Func<bool, Computer> _computerFactory;
     private readonly Action<Computer> _computerOpen;
     private readonly bool _allowElevatedHelper;
+    private readonly Func<bool> _isPawnIoInstalled;
     private Computer? _computer;
     private CancellationTokenSource? _helperCancellation;
     private NamedPipeServerStream? _helperPipe;
@@ -35,6 +47,7 @@ internal sealed class CpuTemperatureReader : IDisposable
     private double _helperPower;
     private string? _loggedSensor;
     private string? _loggedPowerSensor;
+    private CpuTemperatureAvailability _availability = CpuTemperatureAvailability.Unknown;
     private int _consecutiveNoSensorReads;
     // The motherboard/Super-I/O tree can retain significantly more native
     // driver state. Open it only after a CPU-only scan has actually failed.
@@ -60,7 +73,7 @@ internal sealed class CpuTemperatureReader : IDisposable
     internal CpuTemperatureReader(
         Func<bool, Computer> computerFactory,
         Action<Computer> computerOpen)
-        : this(computerFactory, computerOpen, allowElevatedHelper: true)
+        : this(computerFactory, computerOpen, allowElevatedHelper: true, isPawnIoInstalled: null)
     {
     }
 
@@ -68,13 +81,35 @@ internal sealed class CpuTemperatureReader : IDisposable
         Func<bool, Computer> computerFactory,
         Action<Computer> computerOpen,
         bool allowElevatedHelper)
+        : this(computerFactory, computerOpen, allowElevatedHelper, isPawnIoInstalled: null)
+    {
+    }
+
+    internal CpuTemperatureReader(
+        Func<bool, Computer> computerFactory,
+        Action<Computer> computerOpen,
+        bool allowElevatedHelper,
+        Func<bool>? isPawnIoInstalled)
     {
         _computerFactory = computerFactory ?? throw new ArgumentNullException(nameof(computerFactory));
         _computerOpen = computerOpen ?? throw new ArgumentNullException(nameof(computerOpen));
         _allowElevatedHelper = allowElevatedHelper;
+        _isPawnIoInstalled = isPawnIoInstalled ?? SafeIsPawnIoInstalled;
     }
 
     public event EventHandler? ReaderReady;
+    public event EventHandler<CpuTemperatureAvailability>? AvailabilityChanged;
+
+    internal CpuTemperatureAvailability Availability
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _availability;
+            }
+        }
+    }
 
     internal bool OpenInProgress
     {
@@ -146,12 +181,33 @@ internal sealed class CpuTemperatureReader : IDisposable
         }
     }
 
+    internal void RetryNow()
+    {
+        lock (_gate)
+        {
+            if (_disposed || !_running)
+            {
+                return;
+            }
+
+            _nextRetryTimestamp = 0;
+            _motherboardFallbackAttempted = false;
+            _helperLaunchAttempted = false;
+            _consecutiveNoSensorReads = 0;
+            CloseLocked();
+            TryScheduleOpenLocked();
+        }
+    }
+
     internal double? Read() => ReadTelemetry().Temperature;
 
     internal double? ReadPower() => ReadTelemetry().PowerWatts;
 
     internal (double? Temperature, double? PowerWatts) ReadTelemetry()
     {
+        CpuTemperatureAvailability? pendingAvailability = null;
+        (double? Temperature, double? PowerWatts) result;
+
         lock (_gate)
         {
             if (_disposed || !_running)
@@ -170,55 +226,75 @@ internal sealed class CpuTemperatureReader : IDisposable
 
             if (_computer is null)
             {
-                return (ReadHelperTemperatureLocked(), ReadHelperPowerLocked());
-            }
+                double? helperTemp = ReadHelperTemperatureLocked();
+                double? helperPower = ReadHelperPowerLocked();
+                if (helperTemp is not null)
+                {
+                    pendingAvailability = SetAvailabilityLocked(CpuTemperatureAvailability.Available);
+                }
 
-            try
+                result = (helperTemp, helperPower);
+            }
+            else
             {
-                (TemperatureCandidate? selectedTemp, PowerCandidate? selectedPower) = ReadBestTelemetry(_computer);
-                if (selectedTemp is null)
+                try
+                {
+                    (TemperatureCandidate? selectedTemp, PowerCandidate? selectedPower) = ReadBestTelemetry(_computer);
+                    if (selectedTemp is null)
+                    {
+                        BandDiagnostics.LogRateLimited(
+                            "cpu-temperature-no-sensor",
+                            "CPU temperature unavailable in primary reader, checking fallback",
+                            TimeSpan.FromMinutes(5));
+                        pendingAvailability = RecordUnavailableReadLocked();
+                        double? helperTemp = ReadHelperTemperatureLocked();
+                        double? helperPower = ReadHelperPowerLocked();
+                        if (helperTemp is not null)
+                        {
+                            pendingAvailability = SetAvailabilityLocked(CpuTemperatureAvailability.Available);
+                        }
+
+                        result = (helperTemp, selectedPower?.Value ?? helperPower);
+                    }
+                    else
+                    {
+                        _consecutiveNoSensorReads = 0;
+                        StopHelperLocked();
+                        pendingAvailability = SetAvailabilityLocked(CpuTemperatureAvailability.Available);
+
+                        if (!string.Equals(_loggedSensor, selectedTemp.Name, StringComparison.Ordinal))
+                        {
+                            _loggedSensor = selectedTemp.Name;
+                            BandDiagnostics.Log(
+                                $"CPU temperature source=LibreHardwareMonitor sensor=\"{selectedTemp.Name}\" value={selectedTemp.Value:0.0}C");
+                        }
+
+                        if (selectedPower is not null && !string.Equals(_loggedPowerSensor, selectedPower.Name, StringComparison.Ordinal))
+                        {
+                            _loggedPowerSensor = selectedPower.Name;
+                            BandDiagnostics.Log(
+                                $"CPU power source=LibreHardwareMonitor sensor=\"{selectedPower.Name}\" value={selectedPower.Value:0.0}W");
+                        }
+
+                        result = (selectedTemp.Value, selectedPower?.Value ?? ReadHelperPowerLocked());
+                    }
+                }
+                catch (Exception ex)
                 {
                     BandDiagnostics.LogRateLimited(
-                        "cpu-temperature-no-sensor",
-                        "CPU temperature unavailable in primary reader, checking elevated helper",
-                        TimeSpan.FromMinutes(5));
-                    RecordUnavailableReadLocked();
-                    double? helperTemp = ReadHelperTemperatureLocked();
-                    double? helperPower = ReadHelperPowerLocked();
-                    return (helperTemp, selectedPower?.Value ?? helperPower);
+                        "cpu-temperature-read-failed",
+                        $"CPU temperature read failed type={ex.GetType().Name}",
+                        TimeSpan.FromMinutes(1));
+                    CloseLocked();
+                    ScheduleRetryLocked();
+                    pendingAvailability = RecordUnavailableReadLocked();
+                    result = (ReadHelperTemperatureLocked(), ReadHelperPowerLocked());
                 }
-
-                _consecutiveNoSensorReads = 0;
-                StopHelperLocked();
-
-                if (!string.Equals(_loggedSensor, selectedTemp.Name, StringComparison.Ordinal))
-                {
-                    _loggedSensor = selectedTemp.Name;
-                    BandDiagnostics.Log(
-                        $"CPU temperature source=LibreHardwareMonitor sensor=\"{selectedTemp.Name}\" value={selectedTemp.Value:0.0}C");
-                }
-
-                if (selectedPower is not null && !string.Equals(_loggedPowerSensor, selectedPower.Name, StringComparison.Ordinal))
-                {
-                    _loggedPowerSensor = selectedPower.Name;
-                    BandDiagnostics.Log(
-                        $"CPU power source=LibreHardwareMonitor sensor=\"{selectedPower.Name}\" value={selectedPower.Value:0.0}W");
-                }
-
-                return (selectedTemp.Value, selectedPower?.Value ?? ReadHelperPowerLocked());
-            }
-            catch (Exception ex)
-            {
-                BandDiagnostics.LogRateLimited(
-                    "cpu-temperature-read-failed",
-                    $"CPU temperature read failed type={ex.GetType().Name}",
-                    TimeSpan.FromMinutes(1));
-                CloseLocked();
-                ScheduleRetryLocked();
-                RecordUnavailableReadLocked();
-                return (ReadHelperTemperatureLocked(), ReadHelperPowerLocked());
             }
         }
+
+        NotifyAvailability(pendingAvailability);
+        return result;
     }
 
     internal void Stop()
@@ -338,6 +414,7 @@ internal sealed class CpuTemperatureReader : IDisposable
                 TimeSpan.FromMinutes(1));
         }
 
+        CpuTemperatureAvailability? pendingAvailability = null;
         lock (_gate)
         {
             _openInProgress = false;
@@ -353,13 +430,15 @@ internal sealed class CpuTemperatureReader : IDisposable
             }
             else if (openError is not null)
             {
-                RecordUnavailableReadLocked();
+                pendingAvailability = RecordUnavailableReadLocked();
             }
             else
             {
                 ScheduleRetryLocked();
             }
         }
+
+        NotifyAvailability(pendingAvailability);
     }
 
     internal static double? ReadTemperature(Computer computer) =>
@@ -498,7 +577,8 @@ internal sealed class CpuTemperatureReader : IDisposable
             return 0;
         }
 
-        if (sensorName.Contains("Total", StringComparison.OrdinalIgnoreCase))
+        if (sensorName.Contains("Total", StringComparison.OrdinalIgnoreCase) ||
+            sensorName.Contains("PPT", StringComparison.OrdinalIgnoreCase))
         {
             return 1;
         }
@@ -531,12 +611,12 @@ internal sealed class CpuTemperatureReader : IDisposable
             (long)(RetryInterval.TotalSeconds * Stopwatch.Frequency);
     }
 
-    private void RecordUnavailableReadLocked()
+    private CpuTemperatureAvailability? RecordUnavailableReadLocked()
     {
         _consecutiveNoSensorReads++;
         if (_consecutiveNoSensorReads < NoSensorRetryThreshold)
         {
-            return;
+            return null;
         }
 
         // Some firmware exposes the CPU package through a motherboard sensor.
@@ -548,14 +628,59 @@ internal sealed class CpuTemperatureReader : IDisposable
             _nextRetryTimestamp = 0;
             _consecutiveNoSensorReads = 0;
             TryScheduleOpenLocked();
-            return;
+            return null;
         }
 
-        // If both regular readers are empty, retain the elevated fallback for
-        // machines whose sensor driver requires it.
+        // If both regular readers are empty, check whether the PawnIO kernel driver
+        // is missing before prompting for elevation (elevation cannot read Ryzen SMU
+        // without PawnIO installed).
         ScheduleRetryLocked();
-        TryStartHelperLocked();
         _consecutiveNoSensorReads = 0;
+
+        if (!_isPawnIoInstalled())
+        {
+            BandDiagnostics.LogRateLimited(
+                "cpu-temperature-pawnio-missing",
+                "CPU temperature unavailable: PawnIO driver is not installed",
+                TimeSpan.FromMinutes(10));
+            return SetAvailabilityLocked(CpuTemperatureAvailability.PawnIoMissing);
+        }
+
+        TryStartHelperLocked();
+        return _helperProcess is null && !_helperLaunchInProgress
+            ? SetAvailabilityLocked(CpuTemperatureAvailability.Unavailable)
+            : null;
+    }
+
+    private CpuTemperatureAvailability? SetAvailabilityLocked(CpuTemperatureAvailability next)
+    {
+        if (_availability == next)
+        {
+            return null;
+        }
+
+        _availability = next;
+        return next;
+    }
+
+    private void NotifyAvailability(CpuTemperatureAvailability? availability)
+    {
+        if (availability is CpuTemperatureAvailability value)
+        {
+            AvailabilityChanged?.Invoke(this, value);
+        }
+    }
+
+    private static bool SafeIsPawnIoInstalled()
+    {
+        try
+        {
+            return PawnIo.IsInstalled;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private double? ReadHelperTemperatureLocked()
@@ -607,6 +732,34 @@ internal sealed class CpuTemperatureReader : IDisposable
             cancellation));
     }
 
+    private static NamedPipeServerStream CreateHelperPipeServer(string pipeName)
+    {
+        var security = new PipeSecurity();
+        SecurityIdentifier? currentUser = WindowsIdentity.GetCurrent().User;
+        if (currentUser is not null)
+        {
+            security.AddAccessRule(new PipeAccessRule(
+                currentUser,
+                PipeAccessRights.FullControl,
+                AccessControlType.Allow));
+        }
+
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize,
+            AccessControlType.Allow));
+
+        return NamedPipeServerStreamAcl.Create(
+            pipeName,
+            PipeDirection.In,
+            1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous,
+            0,
+            0,
+            security);
+    }
+
     private async Task RunHelperClientAsync(
         string executablePath,
         string pipeName,
@@ -614,14 +767,10 @@ internal sealed class CpuTemperatureReader : IDisposable
     {
         NamedPipeServerStream? pipe = null;
         Process? process = null;
+        bool everProducedReading = false;
         try
         {
-            pipe = new NamedPipeServerStream(
-                pipeName,
-                PipeDirection.In,
-                1,
-                PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            pipe = CreateHelperPipeServer(pipeName);
 
             lock (_gate)
             {
@@ -688,6 +837,7 @@ internal sealed class CpuTemperatureReader : IDisposable
                 ParseHelperTelemetryLine(line, out double? parsedTemp, out double? parsedPower);
 
                 bool raiseReady = false;
+                CpuTemperatureAvailability? pendingAvailability = null;
                 lock (_gate)
                 {
                     if (_disposed ||
@@ -703,6 +853,8 @@ internal sealed class CpuTemperatureReader : IDisposable
                     {
                         _helperTemperature = validTemp;
                         _helperTemperatureTimestamp = now;
+                        everProducedReading = true;
+                        pendingAvailability = SetAvailabilityLocked(CpuTemperatureAvailability.Available);
                     }
 
                     if (parsedPower is double validPower)
@@ -718,6 +870,7 @@ internal sealed class CpuTemperatureReader : IDisposable
                     }
                 }
 
+                NotifyAvailability(pendingAvailability);
                 if (raiseReady)
                 {
                     ReaderReady?.Invoke(this, EventArgs.Empty);
@@ -748,6 +901,7 @@ internal sealed class CpuTemperatureReader : IDisposable
         }
         finally
         {
+            CpuTemperatureAvailability? exitAvailability = null;
             lock (_gate)
             {
                 if (ReferenceEquals(_helperCancellation, ownerCancellation))
@@ -757,9 +911,17 @@ internal sealed class CpuTemperatureReader : IDisposable
                     _helperProcess = null;
                     _helperTask = null;
                     _helperLaunchInProgress = false;
+                    if (!everProducedReading && _running && !_disposed && _computer is null)
+                    {
+                        exitAvailability = SetAvailabilityLocked(
+                            _isPawnIoInstalled()
+                                ? CpuTemperatureAvailability.Unavailable
+                                : CpuTemperatureAvailability.PawnIoMissing);
+                    }
                 }
             }
 
+            NotifyAvailability(exitAvailability);
             TryTerminate(process);
             process?.Dispose();
             pipe?.Dispose();

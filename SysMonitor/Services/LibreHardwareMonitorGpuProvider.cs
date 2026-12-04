@@ -214,6 +214,7 @@ internal sealed class LibreHardwareMonitorGpuProvider : IGpuTelemetryProvider
     {
         string hardwareId = SafeIdentifier(hardware);
         string? pnpDeviceId = ReadStringProperty(hardware, "DeviceId");
+        string? pciPrefix = AmdAdlxGpuProvider.ExtractPnpHardwarePrefix(pnpDeviceId);
         var readings = new List<GpuSensorReading>();
 
         foreach (ISensor sensor in hardware.Sensors)
@@ -253,7 +254,7 @@ internal sealed class LibreHardwareMonitorGpuProvider : IGpuTelemetryProvider
             string.IsNullOrWhiteSpace(hardware.Name) ? "Graphics adapter" : hardware.Name.Trim(),
             vendor,
             GpuTelemetrySource.LibreHardwareMonitor,
-            hardwareId,
+            pciPrefix ?? hardwareId,
             pnpDeviceId,
             null,
             null,

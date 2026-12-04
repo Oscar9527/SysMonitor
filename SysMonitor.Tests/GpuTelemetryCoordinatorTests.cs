@@ -165,6 +165,63 @@ public sealed class GpuTelemetryCoordinatorTests
         await coordinator.StopAsync();
     }
 
+    [Fact]
+    public void AmdAdlxOwnsAmdAndMergesWddmVramWhenPnpMatches()
+    {
+        long now = 100 * Stopwatch.Frequency;
+        const string hwPrefix = @"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002&REV_C8";
+        var adlxSample = Sample("adlx-amd", GpuVendor.Amd, GpuTelemetrySource.AmdAdlx, 55) with
+        {
+            HardwareId = hwPrefix,
+            TemperatureCelsius = 68,
+            DedicatedMemoryUsedBytes = null,
+            DedicatedMemoryTotalBytes = null,
+            PowerWatts = 210,
+        };
+        var wddmSample = Sample("wddm-amd", GpuVendor.Amd, GpuTelemetrySource.WindowsWddm, 40) with
+        {
+            HardwareId = hwPrefix,
+            TemperatureCelsius = null,
+            DedicatedMemoryUsedBytes = 4L * 1024 * 1024 * 1024,
+            DedicatedMemoryTotalBytes = 16L * 1024 * 1024 * 1024,
+        };
+
+        var coordinator = new GpuTelemetryCoordinator(
+            new FakeProvider(null),
+            new FakeProvider(Cycle(GpuTelemetrySource.AmdAdlx, now, adlxSample)),
+            new FakeProvider(Cycle(GpuTelemetrySource.WindowsWddm, now, wddmSample)),
+            new FakeProvider(null));
+
+        var snapshot = coordinator.Read(now);
+        Assert.NotNull(snapshot);
+        Assert.Equal("adlx-amd", snapshot.Name);
+        Assert.Equal(55, snapshot.UsagePercent);
+        Assert.Equal(68, snapshot.TemperatureCelsius);
+        Assert.Equal(210, snapshot.PowerWatts);
+        Assert.Equal(4L * 1024 * 1024 * 1024, snapshot.MemoryUsedBytes);
+        Assert.Equal(16L * 1024 * 1024 * 1024, snapshot.MemoryTotalBytes);
+    }
+
+    [Fact]
+    public void HybridLaptop_NvidiaSmiOwnsNvidiaWhileWddmProvidesAmdApu()
+    {
+        long now = 100 * Stopwatch.Frequency;
+        var smiSample = Sample("RTX 3060", GpuVendor.Nvidia, GpuTelemetrySource.NvidiaSmi, 10);
+        var wddmNvidia = Sample("WDDM RTX 3060", GpuVendor.Nvidia, GpuTelemetrySource.WindowsWddm, 95);
+        var wddmAmd = Sample("AMD Radeon(TM) Graphics", GpuVendor.Amd, GpuTelemetrySource.WindowsWddm, 45);
+
+        var coordinator = new GpuTelemetryCoordinator(
+            new FakeProvider(Cycle(GpuTelemetrySource.NvidiaSmi, now, smiSample)),
+            new FakeProvider(null),
+            new FakeProvider(Cycle(GpuTelemetrySource.WindowsWddm, now, wddmNvidia, wddmAmd)),
+            new FakeProvider(null));
+
+        var snapshot = coordinator.Read(now);
+        Assert.NotNull(snapshot);
+        Assert.Equal("AMD Radeon(TM) Graphics", snapshot.Name);
+        Assert.Equal(45, snapshot.UsagePercent);
+    }
+
     private static GpuProviderCycle Cycle(
         GpuTelemetrySource source,
         long timestamp,

@@ -23,4 +23,23 @@ public sealed class CpuFrequencyReaderTests
         double? frequency = new CpuFrequencyReader().ReadCurrentMhz();
         Assert.True(frequency is null or > 0d);
     }
+
+    [Fact]
+    public void ComputeEffectiveMhzScalesNominalBaseByPerformancePercent()
+    {
+        double? boostMhz = CpuFrequencyReader.ComputeEffectiveMhz(
+            new uint[] { 3201, 3201 },
+            new uint[] { 3201, 3201 },
+            125.0);
+
+        Assert.Equal(4001.25d, boostMhz);
+    }
+
+    [Fact]
+    public void ComputeEffectiveMhzFallsBackToCurrentMhzWhenPerformanceUnavailable()
+    {
+        Assert.Equal(2800d, CpuFrequencyReader.ComputeEffectiveMhz(new uint[] { 3201 }, new uint[] { 2800 }, null));
+        Assert.Equal(2800d, CpuFrequencyReader.ComputeEffectiveMhz(new uint[] { 3201 }, new uint[] { 2800 }, double.NaN));
+        Assert.Equal(2800d, CpuFrequencyReader.ComputeEffectiveMhz(new uint[] { 3201 }, new uint[] { 2800 }, 0d));
+    }
 }

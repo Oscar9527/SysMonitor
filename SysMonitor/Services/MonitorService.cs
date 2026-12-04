@@ -55,8 +55,14 @@ public sealed class MonitorService : IMonitorService
     private CpuTemperatureSource _cpuTemperatureSource;
 
     public event EventHandler<MonitorSnapshot>? SnapshotUpdated;
+    public event EventHandler<bool>? PawnIoMissingChanged;
+
+    public bool IsPawnIoMissing =>
+        _cpuTemperatureReader?.Availability == CpuTemperatureAvailability.PawnIoMissing;
 
     public MonitorSnapshot Latest => Volatile.Read(ref _latest);
+
+    public void RetryCpuTemperatureReader() => _cpuTemperatureReader?.RetryNow();
 
     public void SetSamplingInterval(TimeSpan interval)
     {
@@ -90,6 +96,7 @@ public sealed class MonitorService : IMonitorService
         if (_cpuTemperatureReader is not null)
         {
             _cpuTemperatureReader.ReaderReady += OnCpuTemperatureReaderReady;
+            _cpuTemperatureReader.AvailabilityChanged += OnCpuTemperatureAvailabilityChanged;
         }
         TimeSpan samplingInterval = options.SamplingInterval is { } interval && interval >= TimeSpan.FromMilliseconds(250)
             ? interval
@@ -186,9 +193,11 @@ public sealed class MonitorService : IMonitorService
                     if (_cpuTemperatureReader is not null)
                     {
                         _cpuTemperatureReader.ReaderReady -= OnCpuTemperatureReaderReady;
+                        _cpuTemperatureReader.AvailabilityChanged -= OnCpuTemperatureAvailabilityChanged;
                         _cpuTemperatureReader.Dispose();
                     }
 
+                    _cpuFrequencyReader.Dispose();
                     _cpuReader.Dispose();
                     _samplingWakeup.Dispose();
                 }
@@ -330,6 +339,9 @@ public sealed class MonitorService : IMonitorService
             // A sampling loop wakeup was already queued.
         }
     }
+
+    private void OnCpuTemperatureAvailabilityChanged(object? sender, CpuTemperatureAvailability availability) =>
+        PawnIoMissingChanged?.Invoke(this, availability == CpuTemperatureAvailability.PawnIoMissing);
 
     private async Task CleanupFailedStartAsync()
     {

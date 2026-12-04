@@ -58,6 +58,7 @@ public partial class App : System.Windows.Application
     private BandWindow? _bandWindow;
     private DetailWindow? _detailWindow;
     private AppearanceSettingsWindow? _appearanceSettingsWindow;
+    private PawnIoSetupWindow? _pawnIoSetupWindow;
     private DispatcherTimer? _bandRecreateTimer;
     private UiRefreshScheduler? _snapshotRefreshScheduler;
     private MonitorSnapshot? _pendingSnapshot;
@@ -67,6 +68,8 @@ public partial class App : System.Windows.Application
     private bool _isExiting;
     private bool _userPreferenceEventsSubscribed;
     private bool _sessionGameSafeMode;
+    private bool _pawnIoMissing;
+    private bool _pawnIoAutoPromptShown;
     private GameOverlayTargetOption? _explicitGameOverlayTarget;
     private long _bandGeneration;
     private long _detailPresentationGeneration;
@@ -213,6 +216,7 @@ public partial class App : System.Windows.Application
             _trayIcon.SetGameOverlayMetrics(_settings.GameOverlayMetrics?.ToEffective() ?? new GameOverlayMetricVisibility());
 
             _monitorService.SnapshotUpdated += OnSnapshotUpdated;
+            _monitorService.PawnIoMissingChanged += OnPawnIoMissingChanged;
             _snapshotRefreshScheduler = new UiRefreshScheduler(
                 action =>
                 {
@@ -254,6 +258,7 @@ public partial class App : System.Windows.Application
         _trayIcon.GameOverlayAppearanceRequested += OnGameOverlayAppearanceRequested;
         _trayIcon.GameOverlayConfigurationRequested += OnGameOverlayConfigurationRequested;
         _trayIcon.AppearanceSettingsRequested += OnAppearanceSettingsRequested;
+        _trayIcon.PawnIoSetupRequested += OnPawnIoSetupRequested;
         _trayIcon.GameSafeModeChangeRequested += OnGameSafeModeChangeRequested;
         _trayIcon.PinToggled += OnTrayPinToggled;
         _trayIcon.StartupToggled += OnTrayStartupToggled;
@@ -634,6 +639,69 @@ public partial class App : System.Windows.Application
             _settings.BandHorizontalOffsetDip,
             _settings.BandMetricVisibility?.ToEffective() ?? BandMetricVisibility.All);
 
+    private void OnPawnIoMissingChanged(object? sender, bool missing)
+    {
+        if (_isExiting || Dispatcher.HasShutdownStarted)
+        {
+            return;
+        }
+
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (_isExiting)
+            {
+                return;
+            }
+
+            _pawnIoMissing = missing;
+            _trayIcon?.SetPawnIoMissing(missing);
+            _detailWindow?.SetPawnIoMissing(missing);
+
+            if (missing && !_settings.PawnIoPromptDismissed && !_pawnIoAutoPromptShown)
+            {
+                _pawnIoAutoPromptShown = true;
+                ShowPawnIoSetupWindow();
+            }
+        }, DispatcherPriority.Background);
+    }
+
+    private void OnPawnIoSetupRequested(object? sender, EventArgs e)
+    {
+        if (_isExiting)
+        {
+            return;
+        }
+
+        ShowPawnIoSetupWindow();
+    }
+
+    private void ShowPawnIoSetupWindow()
+    {
+        if (_pawnIoSetupWindow is { IsVisible: true } existing)
+        {
+            existing.Activate();
+            return;
+        }
+
+        var window = new PawnIoSetupWindow(
+            () => _monitorService?.RetryCpuTemperatureReader(),
+            () =>
+            {
+                _settings.PawnIoPromptDismissed = true;
+                _ = TryPatchSettings(settings => settings.PawnIoPromptDismissed = true);
+            });
+        window.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_pawnIoSetupWindow, window))
+            {
+                _pawnIoSetupWindow = null;
+            }
+        };
+        _pawnIoSetupWindow = window;
+        window.Show();
+        window.Activate();
+    }
+
     private void OnAppearanceSettingsRequested(object? sender, EventArgs e)
     {
         if (_isExiting)
@@ -874,8 +942,10 @@ public partial class App : System.Windows.Application
             detail.ApplyTheme(theme);
         }
         detail.SetPinned(_settings.PanelTopmost);
+        detail.SetPawnIoMissing(_pawnIoMissing);
         detail.PinChanged += OnDetailPinChanged;
         detail.HideRequested += OnDetailHideRequested;
+        detail.PawnIoSetupRequested += OnPawnIoSetupRequested;
         detail.LocationChanged += OnDetailLocationChanged;
 
         detail.WindowStartupLocation = WindowStartupLocation.Manual;
@@ -1881,6 +1951,7 @@ public partial class App : System.Windows.Application
             if (_monitorService is not null)
             {
                 _monitorService.SnapshotUpdated -= OnSnapshotUpdated;
+                _monitorService.PawnIoMissingChanged -= OnPawnIoMissingChanged;
                 _snapshotRefreshScheduler?.Dispose();
                 _snapshotRefreshScheduler = null;
                 Interlocked.Exchange(ref _pendingSnapshot, null);
@@ -2008,6 +2079,7 @@ public partial class App : System.Windows.Application
                 {
                     _detailWindow.PinChanged -= OnDetailPinChanged;
                     _detailWindow.HideRequested -= OnDetailHideRequested;
+                    _detailWindow.PawnIoSetupRequested -= OnPawnIoSetupRequested;
                     _detailWindow.LocationChanged -= OnDetailLocationChanged;
                     _detailWindow.ForceClose();
                 }
@@ -2018,6 +2090,21 @@ public partial class App : System.Windows.Application
                 finally
                 {
                     _detailWindow = null;
+                }
+            }
+
+            if (_pawnIoSetupWindow is not null)
+            {
+                try
+                {
+                    _pawnIoSetupWindow.Close();
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    _pawnIoSetupWindow = null;
                 }
             }
 
@@ -2056,6 +2143,7 @@ public partial class App : System.Windows.Application
                     _trayIcon.GameOverlayAppearanceRequested -= OnGameOverlayAppearanceRequested;
                     _trayIcon.GameOverlayConfigurationRequested -= OnGameOverlayConfigurationRequested;
                     _trayIcon.AppearanceSettingsRequested -= OnAppearanceSettingsRequested;
+                    _trayIcon.PawnIoSetupRequested -= OnPawnIoSetupRequested;
                     _trayIcon.GameSafeModeChangeRequested -= OnGameSafeModeChangeRequested;
                     _trayIcon.PinToggled -= OnTrayPinToggled;
                     _trayIcon.StartupToggled -= OnTrayStartupToggled;
