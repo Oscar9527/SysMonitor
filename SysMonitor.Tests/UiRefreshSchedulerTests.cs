@@ -10,11 +10,16 @@ public sealed class UiRefreshSchedulerTests
     public async Task StrictModeHonorsMinimumIntervalAndUsesLatestCallback()
     {
         TimeSpan interval = TimeSpan.FromMilliseconds(100);
+        int checks = 0;
         var first = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         var second = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var scheduler = new UiRefreshScheduler(
             dispatch: action => action(),
-            isActive: () => true,
+            isActive: () =>
+            {
+                if (Interlocked.Increment(ref checks) == 1) Thread.Sleep(30);
+                return true;
+            },
             callback: () => { },
             interval: interval,
             enforceMinimumInterval: true);

@@ -68,6 +68,7 @@ public sealed class GameOverlayController : IAsyncDisposable
     private bool _disposed;
     private long _generation;
     private long _targetEpoch;
+    private GameOverlayFrameSnapshot? _transitionFrame;
     private long _metricsSequence;
 
     public GameOverlayController(
@@ -157,18 +158,21 @@ public sealed class GameOverlayController : IAsyncDisposable
         GameOverlayActivationSource source,
         ForegroundTarget? triggerBefore)
     {
-        CancellationTokenSource cancellation;
+        CancellationToken cancellation;
         long generation;
-        long targetEpoch;
         lock (_stateGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _desiredVisible = visible;
             generation = ++_generation;
-            targetEpoch = ++_targetEpoch;
+            _targetEpoch++;
+            _transitionFrame = visible
+                ? new(null, GameOverlayFrameStatus.Starting, DateTimeOffset.UtcNow)
+                : null;
             _targetCancellation?.Cancel();
             _targetCancellation?.Dispose();
-            _targetCancellation = cancellation = new CancellationTokenSource();
+            _targetCancellation = new CancellationTokenSource();
+            cancellation = _targetCancellation.Token;
             _uiRefreshScheduler.InvalidatePending();
         }
 
@@ -178,7 +182,7 @@ public sealed class GameOverlayController : IAsyncDisposable
             {
                 lock (_viewUpdateGate)
                 {
-                    if (IsTargetEpochCurrent(targetEpoch))
+                    if (IsCurrent(generation, visible: false))
                     {
                         _view.HideOverlay();
                     }
@@ -187,7 +191,7 @@ public sealed class GameOverlayController : IAsyncDisposable
         }
 
         RaiseStateChanged();
-        return ProcessRequestAsync(visible, source, triggerBefore, generation, cancellation.Token);
+        return ProcessRequestAsync(visible, source, triggerBefore, generation, cancellation);
     }
 
     private async Task ProcessRequestAsync(
@@ -219,7 +223,8 @@ public sealed class GameOverlayController : IAsyncDisposable
                     cancellationToken).ConfigureAwait(false);
             if (target is null)
             {
-                long waitingEpoch = BeginTargetTransition();
+                var waiting = new GameOverlayFrameSnapshot(null, GameOverlayFrameStatus.WaitingForTarget, DateTimeOffset.UtcNow);
+                if (!TryBeginTargetTransition(generation, out long waitingEpoch, waiting)) return;
                 RunOnUi(() =>
                 {
                     lock (_viewUpdateGate)
@@ -228,12 +233,7 @@ public sealed class GameOverlayController : IAsyncDisposable
                             IsTargetEpochCurrent(waitingEpoch))
                         {
                             _view.SetTarget(null);
-                            _view.UpdateMetrics(
-                                _monitorService.Latest,
-                                new GameOverlayFrameSnapshot(
-                                    null,
-                                    GameOverlayFrameStatus.WaitingForTarget,
-                                    DateTimeOffset.UtcNow));
+                            _view.UpdateMetrics(_monitorService.Latest, waiting);
                             _uiRefreshScheduler.RestartInterval();
                             _view.ShowWithoutActivation();
                         }
@@ -251,7 +251,7 @@ public sealed class GameOverlayController : IAsyncDisposable
                 return;
             }
 
-            long targetEpoch = BeginTargetTransition();
+            if (!TryBeginTargetTransition(generation, out long targetEpoch)) return;
             RunOnUi(() =>
             {
                 lock (_viewUpdateGate)
@@ -320,14 +320,14 @@ public sealed class GameOverlayController : IAsyncDisposable
 
                             bool processChanged = currentTarget?.ProcessId != newTarget.ProcessId ||
                                                   currentTarget.ProcessStartedAt != newTarget.ProcessStartedAt;
-                            _targetTracker.SetManualTarget(newTarget);
-                            long targetEpoch = BeginTargetTransition();
                             GameOverlayFrameSnapshot initialFrame = processChanged
                                 ? new GameOverlayFrameSnapshot(
                                     null,
                                     GameOverlayFrameStatus.Starting,
                                     DateTimeOffset.UtcNow)
                                 : _frameProvider.Latest;
+                            if (!TryBeginTargetTransition(generation, out long targetEpoch,
+                                    processChanged ? initialFrame : null, newTarget)) break;
                             RunOnUi(() =>
                             {
                                 lock (_viewUpdateGate)
@@ -354,6 +354,11 @@ public sealed class GameOverlayController : IAsyncDisposable
                                     await _frameProvider.StopAsync().ConfigureAwait(false);
                                 }
                                 await _frameProvider.StartAsync(newTarget.ProcessId, cancellationToken).ConfigureAwait(false);
+                                lock (_stateGate)
+                                {
+                                    if (_disposed || targetEpoch != _targetEpoch) continue;
+                                    _transitionFrame = null;
+                                }
                                 RequestUiUpdate();
                             }
                         }
@@ -420,15 +425,23 @@ public sealed class GameOverlayController : IAsyncDisposable
         }
     }
 
-    private long BeginTargetTransition()
+    private bool TryBeginTargetTransition(long generation, out long epoch,
+        GameOverlayFrameSnapshot? placeholder = null, ForegroundTarget? target = null)
     {
-        long epoch;
         lock (_stateGate)
         {
+            if (_disposed || !_desiredVisible || generation != _generation)
+            {
+                epoch = 0;
+                return false;
+            }
+
+            if (target is not null) _targetTracker.SetManualTarget(target);
             epoch = ++_targetEpoch;
+            _transitionFrame = placeholder;
             _uiRefreshScheduler.InvalidatePending();
+            return true;
         }
-        return epoch;
     }
 
     private bool IsTargetEpochCurrent(long epoch)
@@ -464,20 +477,43 @@ public sealed class GameOverlayController : IAsyncDisposable
     {
         lock (_viewUpdateGate)
         {
-            if (IsTargetEpochCurrent(epoch) &&
-                sequence == Volatile.Read(ref _metricsSequence) &&
-                DesiredVisible &&
-                _view.OverlayVisible)
+            GameOverlayFrameSnapshot? placeholder;
+            lock (_stateGate)
             {
-                _view.UpdateMetrics(_monitorService.Latest, _frameProvider.Latest);
+                if (_disposed || !_desiredVisible || epoch != _targetEpoch || sequence != _metricsSequence)
+                {
+                    return;
+                }
+                placeholder = _transitionFrame;
+            }
+            if (_view.OverlayVisible)
+            {
+                // A hardware tick may arrive while the old FPS collector is still stopping.
+                _view.UpdateMetrics(_monitorService.Latest, placeholder ?? _frameProvider.Latest);
             }
         }
     }
 
     private void OnTargetInvalidated(object? sender, EventArgs e)
     {
-        _targetTracker.MarkTargetExited();
-        long targetEpoch = BeginTargetTransition();
+        var waiting = new GameOverlayFrameSnapshot(null, GameOverlayFrameStatus.WaitingForTarget, DateTimeOffset.UtcNow);
+        CancellationToken cancellation;
+        long generation;
+        long targetEpoch;
+        lock (_stateGate)
+        {
+            if (_disposed || !_desiredVisible) return;
+            _targetTracker.MarkTargetExited();
+            generation = ++_generation;
+            targetEpoch = ++_targetEpoch;
+            _transitionFrame = waiting;
+            _uiRefreshScheduler.InvalidatePending();
+            _targetCancellation?.Cancel();
+            _targetCancellation?.Dispose();
+            _targetCancellation = new CancellationTokenSource();
+            cancellation = _targetCancellation.Token;
+        }
+
         RunOnUi(() =>
         {
             lock (_viewUpdateGate)
@@ -488,12 +524,7 @@ public sealed class GameOverlayController : IAsyncDisposable
                 }
 
                 _view.SetTarget(null);
-                _view.UpdateMetrics(
-                    _monitorService.Latest,
-                    new GameOverlayFrameSnapshot(
-                        null,
-                        GameOverlayFrameStatus.WaitingForTarget,
-                        DateTimeOffset.UtcNow));
+                _view.UpdateMetrics(_monitorService.Latest, waiting);
                 _uiRefreshScheduler.RestartInterval();
                 if (DesiredVisible)
                 {
@@ -501,22 +532,7 @@ public sealed class GameOverlayController : IAsyncDisposable
                 }
             }
         });
-        CancellationTokenSource cancellation;
-        long generation;
-        lock (_stateGate)
-        {
-            if (_disposed || !_desiredVisible)
-            {
-                return;
-            }
-
-            generation = ++_generation;
-            _targetCancellation?.Cancel();
-            _targetCancellation?.Dispose();
-            _targetCancellation = cancellation = new CancellationTokenSource();
-        }
-
-        _ = RetargetAfterExitAsync(generation, cancellation.Token);
+        _ = RetargetAfterExitAsync(generation, cancellation);
     }
 
     private async Task RetargetAfterExitAsync(long generation, CancellationToken cancellationToken)
@@ -544,7 +560,7 @@ public sealed class GameOverlayController : IAsyncDisposable
                 return;
             }
 
-            long targetEpoch = BeginTargetTransition();
+            if (!TryBeginTargetTransition(generation, out long targetEpoch)) return;
             RunOnUi(() =>
             {
                 lock (_viewUpdateGate)

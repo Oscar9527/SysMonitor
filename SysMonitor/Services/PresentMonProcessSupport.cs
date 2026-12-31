@@ -108,6 +108,7 @@ internal sealed class PresentMonBoundedLineReader
 {
     private readonly TextReader _reader;
     private readonly char[] _buffer = new char[1024];
+    private readonly StringBuilder _partial = new(256);
     private int _bufferIndex;
     private int _bufferLength;
 
@@ -115,7 +116,8 @@ internal sealed class PresentMonBoundedLineReader
 
     internal async Task<string?> ReadLineAsync(CancellationToken cancellationToken)
     {
-        var line = new StringBuilder(256);
+        // A reader has one consumer. Most rows fit directly in the read buffer.
+        StringBuilder line = _partial.Clear();
         while (true)
         {
             if (_bufferIndex >= _bufferLength)
@@ -124,6 +126,10 @@ internal sealed class PresentMonBoundedLineReader
                 _bufferIndex = 0;
                 if (_bufferLength == 0)
                 {
+                    if (line.Length > PresentMonCsvParser.MaximumLineLength)
+                    {
+                        throw new InvalidDataException("PresentMon emitted an overlong CSV row.");
+                    }
                     return line.Length == 0 ? null : line.ToString();
                 }
             }
@@ -131,6 +137,13 @@ internal sealed class PresentMonBoundedLineReader
             int newline = Array.IndexOf(_buffer, '\n', _bufferIndex, _bufferLength - _bufferIndex);
             int end = newline >= 0 ? newline : _bufferLength;
             int count = end - _bufferIndex;
+            if (newline >= 0 && line.Length == 0)
+            {
+                int start = _bufferIndex;
+                _bufferIndex = newline + 1;
+                if (count > 0 && _buffer[newline - 1] == '\r') count--;
+                return new string(_buffer, start, count);
+            }
             if (line.Length + count > PresentMonCsvParser.MaximumLineLength + 1)
             {
                 throw new InvalidDataException("PresentMon emitted an overlong CSV row.");

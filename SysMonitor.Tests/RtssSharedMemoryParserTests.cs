@@ -1,10 +1,31 @@
 using System.Buffers.Binary;
+using System.IO.MemoryMappedFiles;
 using SysMonitor.Services;
 
 namespace SysMonitor.Tests;
 
 public sealed class RtssSharedMemoryParserTests
 {
+    [Theory]
+    [InlineData(284, 50d)]
+    [InlineData(12416, 144.4)]
+    [InlineData(1048576, 144.4)]
+    public void MappedReaderUsesOnlyTheTargetCountersAndHonorsMappingBounds(int size, double expected)
+    {
+        byte[] bytes = CreateFixture(size, 2);
+        uint now = unchecked((uint)Environment.TickCount64);
+        WriteEntry(bytes, 0, 100, now - 1000, now, 77, 12500);
+        WriteEntry(bytes, 1, 200, now - 1000, now, 88, 20000, size >= 5028 ? 1444u : null);
+        using var mapping = MemoryMappedFile.CreateNew(null, bytes.Length);
+        using var view = mapping.CreateViewAccessor();
+        view.WriteArray(0, bytes, 0, bytes.Length);
+
+        Assert.Equal(expected, RtssSharedMemoryReader.TryReadStableEntry(view, bytes.Length, 200)?.Value);
+        Assert.Null(RtssSharedMemoryReader.TryReadStableEntry(view, bytes.Length - 1, 200)?.Value);
+        Assert.Null(RtssSharedMemoryReader.TryReadStableEntry(view, bytes.Length, 300)?.Value);
+        Assert.Null(RtssSharedMemoryReader.TryReadStableEntry(view, bytes.Length, 0)?.Value);
+    }
+
     [Fact]
     public void Version221FixtureUsesRollingFpsForExactPid()
     {

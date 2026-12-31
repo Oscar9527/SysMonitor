@@ -11,6 +11,7 @@ internal sealed class GameOverlayFrameProviderAdapter :
     IAsyncDisposable
 {
     private readonly IFrameRateProvider _provider;
+    private readonly object _snapshotGate = new();
     private GameOverlayFrameSnapshot _latest;
     private bool _disposed;
 
@@ -32,20 +33,36 @@ internal sealed class GameOverlayFrameProviderAdapter :
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        lock (_snapshotGate)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
         }
 
-        _disposed = true;
         _provider.SnapshotUpdated -= OnSnapshotUpdated;
         await _provider.DisposeAsync().ConfigureAwait(false);
     }
 
     private void OnSnapshotUpdated(object? sender, FrameRateSnapshot snapshot)
     {
-        GameOverlayFrameSnapshot mapped = Map(snapshot);
-        Volatile.Write(ref _latest, mapped);
+        GameOverlayFrameSnapshot mapped;
+        lock (_snapshotGate)
+        {
+            // Providers invoke subscribers outside their publication locks.
+            // Do not put an already-superseded callback back into Latest.
+            if (_disposed || !ReferenceEquals(snapshot, _provider.Latest))
+            {
+                return;
+            }
+
+            mapped = Map(snapshot);
+            Volatile.Write(ref _latest, mapped);
+        }
+
         SnapshotUpdated?.Invoke(this, mapped);
     }
 

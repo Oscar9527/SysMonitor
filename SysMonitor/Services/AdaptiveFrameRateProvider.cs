@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using SysMonitor.Models;
 
 namespace SysMonitor.Services;
@@ -40,7 +41,8 @@ internal sealed class AdaptiveFrameRateProvider : IFrameRateProvider
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_worker is { IsCompleted: false } && _targetProcessId == processId)
+            if (_worker is { IsCompleted: false } && _targetProcessId == processId &&
+                _cancellation is { IsCancellationRequested: false })
             {
                 return;
             }
@@ -63,34 +65,6 @@ internal sealed class AdaptiveFrameRateProvider : IFrameRateProvider
                     DateTimeOffset.UtcNow,
                     "No frame-rate target process."));
                 return;
-            }
-
-            try
-            {
-                string? exePath = ProcessExecutablePathResolver.TryResolve(processId);
-                if (string.IsNullOrWhiteSpace(exePath))
-                {
-                    try
-                    {
-                        using var proc = System.Diagnostics.Process.GetProcessById(processId);
-                        exePath = proc.MainModule?.FileName;
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                if (!string.IsNullOrWhiteSpace(exePath))
-                {
-                    _ = RtssLegacyCompatibilityService.CreateDefault().TryAutoEnableForExecutable(exePath, out _);
-                }
-                else
-                {
-                    _ = RtssLegacyCompatibilityService.TryEnsureRtssRunning(out _);
-                }
-            }
-            catch
-            {
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -180,9 +154,8 @@ internal sealed class AdaptiveFrameRateProvider : IFrameRateProvider
 
     private async Task PollAsync(int generation, int processId, CancellationToken cancellationToken)
     {
-        DateTimeOffset? unavailableSince = DateTimeOffset.UtcNow;
+        long? unavailableSince = Stopwatch.GetTimestamp();
         bool fallbackStarted = false;
-        bool rtssActive = false;
         int recoverySamples = 0;
         try
         {
@@ -190,12 +163,12 @@ internal sealed class AdaptiveFrameRateProvider : IFrameRateProvider
                    Volatile.Read(ref _generation) == generation)
             {
                 DateTimeOffset now = DateTimeOffset.UtcNow;
+                long timestamp = Stopwatch.GetTimestamp();
                 SharedMemoryValue result = _rtss.Read(processId);
                 if (IsValidFps(result.Value))
                 {
                     double fps = result.Value!.Value;
-                    recoverySamples++;
-                    bool recoveryConfirmed = !fallbackStarted || recoverySamples >= 2;
+                    bool recoveryConfirmed = !fallbackStarted || ++recoverySamples >= 2;
                     if (recoveryConfirmed)
                     {
                         if (fallbackStarted)
@@ -205,7 +178,6 @@ internal sealed class AdaptiveFrameRateProvider : IFrameRateProvider
                             SetFallbackEnabled(generation, enabled: false);
                         }
 
-                        rtssActive = true;
                         unavailableSince = null;
                         PublishRtssIfCurrent(generation, new FrameRateSnapshot(
                             fps,
@@ -224,29 +196,24 @@ internal sealed class AdaptiveFrameRateProvider : IFrameRateProvider
                 else
                 {
                     recoverySamples = 0;
-                    unavailableSince ??= now;
-                    if (rtssActive && now - unavailableSince.Value < FallbackDelay)
-                    {
-                        await Task.Delay(PollInterval, cancellationToken).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    rtssActive = false;
-                    if (now - unavailableSince.Value >= FallbackDelay && !fallbackStarted)
-                    {
-                        SetFallbackEnabled(generation, enabled: true);
-                        fallbackStarted = true;
-                        await _fallback.StartAsync(processId, cancellationToken).ConfigureAwait(false);
-                    }
-
+                    unavailableSince ??= timestamp;
+                    bool fallbackDue = Stopwatch.GetElapsedTime(unavailableSince.Value, timestamp) >= FallbackDelay;
                     if (!fallbackStarted)
                     {
+                        // The one-second grace delays starting the fallback,
+                        // not clearing a sample the RTSS reader already rejected.
                         PublishIfCurrent(generation, new FrameRateSnapshot(
                             null,
                             FrameRateStatus.WaitingForFrames,
                             processId,
                             now,
                             result.Reason));
+                        if (fallbackDue)
+                        {
+                            SetFallbackEnabled(generation, enabled: true);
+                            fallbackStarted = true;
+                            await _fallback.StartAsync(processId, cancellationToken).ConfigureAwait(false);
+                        }
                     }
                 }
 
@@ -268,6 +235,11 @@ internal sealed class AdaptiveFrameRateProvider : IFrameRateProvider
         finally
         {
             SetFallbackEnabled(generation, enabled: false);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                PublishIfCurrent(generation, FrameRateSnapshot.Disabled with { SampledAt = DateTimeOffset.UtcNow });
+            }
+
             if (fallbackStarted)
             {
                 await _fallback.StopAsync().ConfigureAwait(false);

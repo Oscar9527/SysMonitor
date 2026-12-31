@@ -180,7 +180,7 @@ public sealed class RtssLegacyCompatibilityService
             {
                 try
                 {
-                    if (!drive.IsReady || (drive.DriveType != DriveType.Fixed && drive.DriveType != DriveType.Removable))
+                    if ((drive.DriveType != DriveType.Fixed && drive.DriveType != DriveType.Removable) || !drive.IsReady)
                     {
                         continue;
                     }
@@ -214,7 +214,7 @@ public sealed class RtssLegacyCompatibilityService
         return false;
     }
 
-    /// <summary>Creates a best-effort production locator without touching disk.</summary>
+    /// <summary>Locates the RTSS profiles for explicit legacy settings changes.</summary>
     public static RtssLegacyCompatibilityService CreateDefault(string? backupDirectory = null)
     {
         string? root = null;
@@ -265,105 +265,17 @@ public sealed class RtssLegacyCompatibilityService
                 bool existingEnabled = false;
                 if (profile is not null)
                 {
-                    try { existingEnabled = PatchProfile(File.ReadAllBytes(profile.Path)).SequenceEqual(File.ReadAllBytes(profile.Path)); }
+                    try
+                    {
+                        byte[] contents = File.ReadAllBytes(profile.Path);
+                        existingEnabled = PatchProfile(contents).AsSpan().SequenceEqual(contents);
+                    }
                     catch (IniAmbiguousException ex) { return Fail(RtssCompatibilityCode.AmbiguousIni, ex.Message, exe, name, profile.Path); }
                 }
-                return Result(true, existingEnabled, false, true, false,
-                    existingEnabled ? RtssCompatibilityCode.Success : RtssCompatibilityCode.Success,
+                return Result(true, existingEnabled, false, !existingEnabled, false, RtssCompatibilityCode.Success,
                     existingEnabled ? "Profile already contains compatibility keys." : "Profile can be enabled.", exe, name, profile?.Path);
             }
             catch (Exception ex) { return Fail(RtssCompatibilityCode.IoError, ex.Message, exe, name); }
-        }
-    }
-
-    public bool TryAutoEnableForExecutable(string executablePath, out string? diagnostic)
-    {
-        diagnostic = null;
-        try
-        {
-            RtssCompatibilityResult result;
-            bool shouldEnsureRunning;
-            lock (ProfileSyncGate)
-            {
-                RtssCompatibilityResult status = GetStatus(executablePath);
-                if (status.Enabled)
-                {
-                    shouldEnsureRunning = true;
-                    result = status;
-                }
-                else if (!status.CanEnable)
-                {
-                    diagnostic = status.Diagnostic;
-                    return false;
-                }
-                else
-                {
-                    result = Enable(executablePath);
-                    diagnostic = result.Diagnostic;
-                    shouldEnsureRunning = result.Success;
-                }
-            }
-
-            if (shouldEnsureRunning)
-            {
-                // Auto-start RTSS in the background so the user never needs to
-                // launch it manually. This is the key to zero-config old-game support.
-                _ = TryEnsureRtssRunning(out _);
-                return true;
-            }
-
-            return result.Success;
-        }
-        catch (Exception ex)
-        {
-            diagnostic = ex.Message;
-            return false;
-        }
-    }
-
-    public static bool IsRtssRunning()
-    {
-        try
-        {
-            var processes = Process.GetProcessesByName("RTSS");
-            bool running = processes.Length > 0;
-            foreach (var p in processes) { p.Dispose(); }
-            return running;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    public static bool TryEnsureRtssRunning(out string? diagnostic)
-    {
-        diagnostic = null;
-        if (IsRtssRunning())
-        {
-            return true;
-        }
-
-        try
-        {
-            if (TryFindRtssInstallation(out string? exePath, out _) && !string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
-            {
-                using Process? started = Process.Start(new ProcessStartInfo
-                {
-                    FileName = exePath,
-                    UseShellExecute = true,
-                    WindowStyle = ProcessWindowStyle.Hidden
-                });
-                return true;
-            }
-
-            diagnostic = "RTSS executable not found.";
-            return false;
-        }
-        catch (Exception ex)
-        {
-            diagnostic = ex.Message;
-            return false;
         }
     }
 
@@ -446,10 +358,12 @@ public sealed class RtssLegacyCompatibilityService
             try
             {
                 var manifest = LoadManifest(name!, out var code, out var diagnostic);
-                if (manifest is null) return Fail(RtssCompatibilityCode.Success, "No managed profile exists.", exe, name);
+                if (code == RtssCompatibilityCode.InvalidManifest)
+                    return Fail(RtssCompatibilityCode.CorruptManifest, diagnostic, exe, name);
+                if (manifest is null) return Fail(RtssCompatibilityCode.ProfileNotFound, "No managed profile exists.", exe, name);
                 string mError;
                 bool manifestValid = TryValidateManifest(manifest, out mError);
-                if (code == RtssCompatibilityCode.InvalidManifest || !manifestValid)
+                if (!manifestValid)
                     return Fail(RtssCompatibilityCode.CorruptManifest, string.IsNullOrEmpty(mError) ? diagnostic : mError, exe, name);
                 if (!PathEquals(manifest.ExecutablePath, exe!)) return Fail(RtssCompatibilityCode.SameBasenameConflict, "Executable does not match managed target.", exe, name, manifest.ProfilePath);
                 if (!File.Exists(manifest.ProfilePath) || HashFile(manifest.ProfilePath) != manifest.AppliedHash)
@@ -476,7 +390,16 @@ public sealed class RtssLegacyCompatibilityService
         {
             var result = new List<RtssManagedTargetSummary>();
             if (!Directory.Exists(_backupDirectory) || !ValidateDirectoryMetadata(_backupDirectory)) return result;
-            foreach (var path in Directory.EnumerateFiles(_backupDirectory, "*.json", SearchOption.TopDirectoryOnly))
+            string[] paths;
+            try
+            {
+                paths = Directory.GetFiles(_backupDirectory, "*.json", SearchOption.TopDirectoryOnly);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return result;
+            }
+            foreach (var path in paths)
             {
                 if (!IsSafeDirectChild(path, _backupDirectory, out var unsafeManifestError))
                 {
@@ -492,8 +415,19 @@ public sealed class RtssLegacyCompatibilityService
                     result.Add(new(false, false, false, false, RtssCompatibilityCode.CorruptManifest, err.Length == 0 ? "Corrupt manifest." : err, m?.ExecutablePath, m?.ExecutableName, m?.ProfilePath, m?.Phase, m?.OriginalExisted ?? false, m?.OriginalHash, m?.AppliedHash));
                     continue;
                 }
-                bool enabled = m.Phase == RtssManifestPhase.Applied && File.Exists(m.ProfilePath) && HashFile(m.ProfilePath) == m.AppliedHash;
-                result.Add(new(true, enabled, !enabled, enabled, enabled ? RtssCompatibilityCode.Success : RtssCompatibilityCode.Conflict, enabled ? "Applied." : "Conflict or pending.", m.ExecutablePath, m.ExecutableName, m.ProfilePath, m.Phase, m.OriginalExisted, m.OriginalHash, m.AppliedHash));
+                bool enabled;
+                try
+                {
+                    enabled = m.Phase == RtssManifestPhase.Applied && File.Exists(m.ProfilePath) && HashFile(m.ProfilePath) == m.AppliedHash;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // A locked profile must not prevent the other HUD settings from opening.
+                    result.Add(new(true, false, false, false, RtssCompatibilityCode.IoError, ex.Message,
+                        m.ExecutablePath, m.ExecutableName, m.ProfilePath, m.Phase, m.OriginalExisted, m.OriginalHash, m.AppliedHash));
+                    continue;
+                }
+                result.Add(new(true, enabled, false, enabled, enabled ? RtssCompatibilityCode.Success : RtssCompatibilityCode.Conflict, enabled ? "Applied." : "Conflict or pending.", m.ExecutablePath, m.ExecutableName, m.ProfilePath, m.Phase, m.OriginalExisted, m.OriginalHash, m.AppliedHash));
             }
             return result;
         }
@@ -588,7 +522,14 @@ public sealed class RtssLegacyCompatibilityService
         if (HasAmbiguousProfileMatch(m.ProfilesDirectory, m.ExecutableName + ".cfg")) { error = "Multiple profiles match this basename."; return false; }
         if (string.Equals(Path.GetFileNameWithoutExtension(m.ProfilePath), "Global", StringComparison.OrdinalIgnoreCase) || string.Equals(Path.GetFileNameWithoutExtension(m.ProfilePath), "Config", StringComparison.OrdinalIgnoreCase)) { error = "Global and Config profiles are not managed."; return false; }
         if (m.Phase is not RtssManifestPhase.Pending and not RtssManifestPhase.Applied || string.IsNullOrEmpty(m.AppliedHash) || string.IsNullOrEmpty(m.OriginalHash)) { error = "Manifest phase or hashes are invalid."; return false; }
-        try { _ = Convert.FromBase64String(m.OriginalBytes ?? string.Empty); } catch { error = "Manifest original bytes are invalid."; return false; }
+        byte[] original;
+        try { original = Convert.FromBase64String(m.OriginalBytes ?? string.Empty); }
+        catch (FormatException) { error = "Manifest original bytes are invalid."; return false; }
+        if ((!m.OriginalExisted && original.Length != 0) || HashBytes(original) != m.OriginalHash)
+        {
+            error = "The saved original profile does not match its checksum.";
+            return false;
+        }
         return true;
     }
 
@@ -827,7 +768,11 @@ public sealed class RtssLegacyCompatibilityService
     private static bool IsUnsafePathSyntax(string path) => path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal) || (path.IndexOf(':', 2) >= 0);
     private static bool PathEquals(string a, string b) => string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
     private static string HashBytes(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
-    private static string HashFile(string path) => HashBytes(File.ReadAllBytes(path));
+    private static string HashFile(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return Convert.ToHexString(SHA256.HashData(stream));
+    }
 
     private static RtssCompatibilityResult Result(bool success, bool enabled, bool managed, bool canEnable, bool canDisable, RtssCompatibilityCode code, string diagnostic, string? exe, string? name, string? profile, bool restart = false) => new(success, enabled, managed, canEnable, canDisable, code, diagnostic, exe, name, profile, restart);
     private static RtssCompatibilityResult Fail(RtssCompatibilityCode code, string diagnostic, string? exe, string? name, string? profile = null) => Result(false, false, false, false, false, code, diagnostic, exe, name, profile);

@@ -23,7 +23,7 @@ internal sealed class UiRefreshScheduler : IDisposable
     private int _inFlight;
     private int _callbackThreadId;
     private long _scheduleVersion;
-    private long _lastCallbackStartedTimestamp = long.MinValue;
+    private long _lastRefreshTimestamp = long.MinValue;
 
     internal UiRefreshScheduler(
         Action<Action> dispatch,
@@ -100,7 +100,7 @@ internal sealed class UiRefreshScheduler : IDisposable
                 return;
             }
 
-            _lastCallbackStartedTimestamp = Stopwatch.GetTimestamp();
+            _lastRefreshTimestamp = Stopwatch.GetTimestamp();
             if (_enforceMinimumInterval && _scheduled && _pendingCallback is not null && _inFlight == 0)
             {
                 ScheduleLocked(GetNextDueTimeLocked());
@@ -120,6 +120,12 @@ internal sealed class UiRefreshScheduler : IDisposable
     {
         DisposeTimerLocked();
         long version = ++_scheduleVersion;
+        // Timer truncates fractional milliseconds. Avoid a tight reschedule
+        // loop when a strict deadline is less than a millisecond away.
+        if (_enforceMinimumInterval && due > TimeSpan.Zero)
+        {
+            due = TimeSpan.FromMilliseconds(Math.Ceiling(due.TotalMilliseconds));
+        }
         _timer = new System.Threading.Timer(
             OnTimer,
             version,
@@ -189,13 +195,14 @@ internal sealed class UiRefreshScheduler : IDisposable
             _pendingCallback = null;
             _inFlight++;
             _callbackThreadId = Environment.CurrentManagedThreadId;
-            _lastCallbackStartedTimestamp = Stopwatch.GetTimestamp();
         }
 
+        bool delivered = false;
         try
         {
             if (_isActive())
             {
+                delivered = true;
                 pending();
             }
         }
@@ -207,6 +214,12 @@ internal sealed class UiRefreshScheduler : IDisposable
         {
             lock (_gate)
             {
+                // A time recorded before the visibility check can precede the
+                // actual display by an arbitrary dispatcher or scheduling delay.
+                if (delivered && _enforceMinimumInterval)
+                {
+                    _lastRefreshTimestamp = Stopwatch.GetTimestamp();
+                }
                 _inFlight--;
                 _callbackThreadId = 0;
                 Monitor.PulseAll(_gate);
@@ -227,12 +240,12 @@ internal sealed class UiRefreshScheduler : IDisposable
 
     private TimeSpan GetNextDueTimeLocked()
     {
-        if (!_enforceMinimumInterval || _lastCallbackStartedTimestamp == long.MinValue)
+        if (!_enforceMinimumInterval || _lastRefreshTimestamp == long.MinValue)
         {
             return TimeSpan.Zero;
         }
 
-        TimeSpan remaining = _interval - Stopwatch.GetElapsedTime(_lastCallbackStartedTimestamp);
+        TimeSpan remaining = _interval - Stopwatch.GetElapsedTime(_lastRefreshTimestamp);
         return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
     }
 

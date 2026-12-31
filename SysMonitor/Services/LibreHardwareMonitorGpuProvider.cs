@@ -213,8 +213,9 @@ internal sealed class LibreHardwareMonitorGpuProvider : IGpuTelemetryProvider
         long monotonicTimestamp)
     {
         string hardwareId = SafeIdentifier(hardware);
-        string? pnpDeviceId = ReadStringProperty(hardware, "DeviceId");
-        string? pciPrefix = AmdAdlxGpuProvider.ExtractPnpHardwarePrefix(pnpDeviceId);
+        string? deviceId = ReadStringProperty(hardware, "DeviceId");
+        string? pnpDeviceId = GpuPnpIdentity.GetInstanceId(deviceId);
+        string? pciPrefix = GpuPnpIdentity.GetPciHardwareId(deviceId);
         var readings = new List<GpuSensorReading>();
 
         foreach (ISensor sensor in hardware.Sensors)
@@ -245,9 +246,7 @@ internal sealed class LibreHardwareMonitorGpuProvider : IGpuTelemetryProvider
         }
 
         GpuSensorSelection selected = GpuSensorSelector.Select(vendor, readings);
-        string stableIdentity = !string.IsNullOrWhiteSpace(pnpDeviceId)
-            ? pnpDeviceId
-            : hardwareId;
+        string stableIdentity = pnpDeviceId ?? $"{hardwareId}/{index}";
         return new GpuProviderSample(
             $"lhm:{stableIdentity.Trim().ToUpperInvariant()}",
             index,

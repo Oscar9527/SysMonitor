@@ -243,6 +243,51 @@ public sealed class TaskbarThemeBugfixTests
         Assert.Equal(62, bottom);
     }
 
+    [Theory]
+    [InlineData(false, true, false, "75°", "", "--°")]
+    [InlineData(false, false, true, "42W", "", "--W")]
+    [InlineData(false, true, true, "42W", "75°", "--W")]
+    [InlineData(true, true, true, "37%", "75° 42W", "--%")]
+    [InlineData(true, false, true, "37%", "42W", "--%")]
+    public void BandWindow_OnlyRendersSelectedMetricsOnce(
+        bool usage, bool temperature, bool power, string primary, string secondary, string missing)
+    {
+        RunSta(() =>
+        {
+            var window = new BandWindow(generation: 1);
+            try
+            {
+                window.ApplyAppearance(new BandAppearanceSettings("Segoe UI", 13,
+                    MetricVisibility: new BandMetricVisibility(
+                        CpuUsage: usage, CpuTemperature: temperature, CpuPower: power,
+                        GpuUsage: usage, GpuTemperature: temperature, GpuPower: power)));
+                var snapshot = MonitorSnapshot.Empty with
+                {
+                    CpuUsagePercent = 37, CpuTemperatureCelsius = 75, CpuPowerWatts = 42,
+                    Gpu = new GpuSnapshot(0, "Test", 37, 75, null, null, DateTimeOffset.UtcNow)
+                        { PowerWatts = 42 }
+                };
+                window.UpdateSnapshot(snapshot);
+                foreach (string prefix in new[] { "Cpu", "Gpu" })
+                {
+                    Assert.Equal(primary, Assert.IsType<TextBlock>(window.FindName(prefix + "ValueText")).Text);
+                    var sub = Assert.IsType<TextBlock>(window.FindName(prefix + "TemperatureText"));
+                    Assert.Equal(secondary, sub.Text);
+                    if (secondary.Length == 0) Assert.Equal(Visibility.Collapsed, sub.Visibility);
+                }
+
+                window.UpdateSnapshot(MonitorSnapshot.Empty);
+                var gpuValue = Assert.IsType<TextBlock>(window.FindName("GpuValueText"));
+                Assert.Equal(missing, gpuValue.Text);
+                Assert.Null(gpuValue.ToolTip);
+            }
+            finally
+            {
+                window.RequestClose();
+            }
+        });
+    }
+
     [Fact]
     public void BandWindow_VisibilityNonFiniteTelemetryAndThemeRefresh_BehaveSafely()
     {

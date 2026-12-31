@@ -6,19 +6,25 @@ internal sealed class FrameRateAggregator
     private static readonly TimeSpan CurrentChainFreshness = TimeSpan.FromSeconds(1.5);
     private static readonly TimeSpan ReceiveFreshness = TimeSpan.FromSeconds(2);
     private const int MaximumChains = 256;
+    private const int MaximumIntervalsPerChain = 4096;
     private const double ChallengerRatio = 1.25d;
     private readonly Dictionary<ulong, ChainState> _chains = new();
     private ulong? _currentChain;
     private ulong? _challengerChain;
     private long _challengerVersion;
     private int _challengerWindows;
-    private DateTimeOffset? _lastReceivedAt;
+    private TimeSpan? _lastReceivedAt;
 
     internal bool HasReceivedFrames => _lastReceivedAt is not null;
     internal int ChainCount => _chains.Count;
+    internal int BufferedIntervalCount => _chains.Values.Sum(chain => chain.Intervals.Count);
 
-    internal bool Add(PresentMonFrame frame, DateTimeOffset receivedAt)
+    internal bool Add(PresentMonFrame frame, TimeSpan receivedAt) =>
+        Add(frame, receivedAt, out _);
+
+    internal bool Add(PresentMonFrame frame, TimeSpan receivedAt, out bool canEstimateFps)
     {
+        canEstimateFps = false;
         if (!double.IsFinite(frame.TimeInSeconds) ||
             !double.IsFinite(frame.MillisecondsBetweenPresents) ||
             frame.TimeInSeconds < 0d ||
@@ -27,12 +33,13 @@ internal sealed class FrameRateAggregator
             return false;
         }
 
-        PruneChains(receivedAt);
-
-        if (!_chains.TryGetValue(frame.SwapChainAddress, out ChainState? chain))
+        if (!_chains.TryGetValue(frame.SwapChainAddress, out ChainState? chain) ||
+            receivedAt - chain.LastReceivedAt > ReceiveFreshness)
         {
+            PruneChains(receivedAt);
             chain = new ChainState();
             _chains.Add(frame.SwapChainAddress, chain);
+            EnforceChainLimit(frame.SwapChainAddress);
         }
 
         if (chain.LastPresentTime is { } lastTime && frame.TimeInSeconds <= lastTime)
@@ -42,21 +49,27 @@ internal sealed class FrameRateAggregator
 
         chain.LastPresentTime = frame.TimeInSeconds;
         chain.LastReceivedAt = receivedAt;
-        chain.WindowVersion++;
         _lastReceivedAt = receivedAt;
         if (frame.MillisecondsBetweenPresents > 0d)
         {
+            chain.LastIntervalReceivedAt = receivedAt;
+            chain.WindowVersion++;
+            if (chain.Intervals.Count == MaximumIntervalsPerChain)
+            {
+                chain.Intervals.Dequeue();
+            }
+
             chain.Intervals.Enqueue(new Interval(
                 frame.TimeInSeconds,
                 frame.MillisecondsBetweenPresents));
         }
 
         Trim(chain, frame.TimeInSeconds);
-        EnforceChainLimit(frame.SwapChainAddress);
+        canEstimateFps = chain.Intervals.Count >= 2;
         return true;
     }
 
-    internal double? Read(DateTimeOffset now)
+    internal double? Read(TimeSpan now)
     {
         PruneChains(now);
 
@@ -67,19 +80,31 @@ internal sealed class FrameRateAggregator
         }
 
         Candidate[] allCandidates = _chains
+            .Where(pair => now - pair.Value.LastIntervalReceivedAt <= ReceiveFreshness)
             .Select(pair => new Candidate(pair.Key, pair.Value, CalculateFps(pair.Value)))
             .Where(candidate => candidate.Fps is not null)
             .OrderByDescending(candidate => candidate.Fps)
             .ThenBy(candidate => candidate.Address)
             .ToArray();
         Candidate[] candidates = allCandidates
-            .Where(candidate => now - candidate.State.LastReceivedAt <= CurrentChainFreshness)
+            .Where(candidate => now - candidate.State.LastIntervalReceivedAt <= CurrentChainFreshness)
             .ToArray();
         if (candidates.Length == 0)
         {
-            return _currentChain is { } staleCurrent
-                ? allCandidates.FirstOrDefault(candidate => candidate.Address == staleCurrent).Fps
-                : allCandidates.FirstOrDefault().Fps;
+            if (_currentChain is { } staleCurrent &&
+                allCandidates.FirstOrDefault(candidate => candidate.Address == staleCurrent).Fps is double currentFps)
+            {
+                return currentFps;
+            }
+
+            if (allCandidates.Length > 0)
+            {
+                SetCurrent(allCandidates[0].Address);
+                return allCandidates[0].Fps;
+            }
+
+            ResetSelection();
+            return null;
         }
 
         Candidate best = candidates[0];
@@ -95,15 +120,13 @@ internal sealed class FrameRateAggregator
                 }
             }
         }
-        bool currentIsFresh = current is not null &&
-                              now - current.Value.State.LastReceivedAt <= CurrentChainFreshness;
-        if (!currentIsFresh)
+        if (current is null)
         {
             SetCurrent(best.Address);
             return best.Fps;
         }
 
-        if (best.Address == current!.Value.Address ||
+        if (best.Address == current.Value.Address ||
             best.Fps!.Value < current.Value.Fps!.Value * ChallengerRatio)
         {
             ClearChallenger();
@@ -155,7 +178,7 @@ internal sealed class FrameRateAggregator
         return totalMilliseconds > 0d && double.IsFinite(fps) && fps >= 0d ? fps : null;
     }
 
-    private void PruneChains(DateTimeOffset now)
+    private void PruneChains(TimeSpan now)
     {
         foreach (ulong address in _chains
                      .Where(pair => now - pair.Value.LastReceivedAt > ReceiveFreshness)
@@ -238,7 +261,8 @@ internal sealed class FrameRateAggregator
     {
         internal Queue<Interval> Intervals { get; } = new();
         internal double? LastPresentTime { get; set; }
-        internal DateTimeOffset LastReceivedAt { get; set; }
+        internal TimeSpan LastReceivedAt { get; set; }
+        internal TimeSpan LastIntervalReceivedAt { get; set; }
         internal long WindowVersion { get; set; }
     }
 

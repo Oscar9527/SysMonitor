@@ -17,13 +17,17 @@ public sealed class AmdGpuProvidersTests
     }
 
     [Fact]
-    public void AdlxExtractPnpHardwarePrefixExtractsPciDevicePrefix()
+    public void PnpIdentifierDistinguishesInstanceFromPciModel()
     {
-        string? prefix = AmdAdlxGpuProvider.ExtractPnpHardwarePrefix(
-            @"pci\ven_1002&dev_744c&subsys_0e3a1002&rev_c8\6&1234567&0&00000008");
+        const string instance = @"pci\ven_1002&dev_744c&subsys_0e3a1002&rev_c8\6&1234567&0&00000008";
+        const string model = @"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002&REV_C8";
 
-        Assert.Equal(@"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002&REV_C8", prefix);
-        Assert.Null(AmdAdlxGpuProvider.ExtractPnpHardwarePrefix(@"ROOT\DISPLAY\0000"));
+        Assert.Equal(model, GpuPnpIdentity.GetPciHardwareId(instance));
+        Assert.Equal(model, GpuPnpIdentity.GetPciHardwareId(model));
+        Assert.Equal(instance, GpuPnpIdentity.GetInstanceId(instance));
+        Assert.Null(GpuPnpIdentity.GetInstanceId(model));
+        Assert.Null(GpuPnpIdentity.GetInstanceId("0x744c"));
+        Assert.Null(GpuPnpIdentity.GetPciHardwareId(@"ROOT\DISPLAY\0000"));
     }
 
     [Fact]
@@ -45,7 +49,7 @@ public sealed class AmdGpuProvidersTests
     }
 
     [Fact]
-    public void WddmFiltersDuplicateDxgiAdaptersLackingPdhEntries()
+    public void WddmRetainsDistinctLuidWithSameHardwareModelAndNoPdhEntries()
     {
         const string hardware = @"PCI\VEN_1002&DEV_1638&SUBSYS_12341002&REV_C5";
         var adapters = new[]
@@ -79,10 +83,36 @@ public sealed class AmdGpuProvidersTests
             DateTimeOffset.UtcNow,
             Stopwatch.GetTimestamp());
 
-        GpuProviderSample single = Assert.Single(result);
-        Assert.Equal("wddm:LUID_0X00000000_0X00012491", single.StableId);
-        Assert.Equal(24.5, single.UsagePercent);
-        Assert.Equal(256L * 1024 * 1024, single.DedicatedMemoryUsedBytes);
-        Assert.Equal(512L * 1024 * 1024, single.DedicatedMemoryTotalBytes);
+        Assert.Collection(result, active =>
+        {
+            Assert.Equal("wddm:LUID_0X00000000_0X00012491", active.StableId);
+            Assert.Equal(0, active.Index);
+            Assert.Equal(24.5, active.UsagePercent);
+            Assert.Equal(256L * 1024 * 1024, active.DedicatedMemoryUsedBytes);
+            Assert.Equal(512L * 1024 * 1024, active.DedicatedMemoryTotalBytes);
+        }, unmeasured =>
+        {
+            Assert.Equal("wddm:LUID_0X00000000_0X0001B782", unmeasured.StableId);
+            Assert.Equal(1, unmeasured.Index);
+            Assert.Null(unmeasured.UsagePercent);
+            Assert.Null(unmeasured.DedicatedMemoryUsedBytes);
+            Assert.Equal(512L * 1024 * 1024, unmeasured.DedicatedMemoryTotalBytes);
+        });
+    }
+
+    [Fact]
+    public void WddmMemoryOnlySampleDoesNotInventZeroUsage()
+    {
+        const string luid = "LUID_0X12345678_0X00012491";
+        const long usedBytes = 3L * 1024 * 1024 * 1024;
+        var memory = WindowsWddmGpuProvider.ParseMemoryUsedByLuid(
+            [new KeyValuePair<string, double>("luid_0x12345678_0x00012491_phys_0", usedBytes)]);
+        GpuProviderSample sample = Assert.Single(WindowsWddmGpuProvider.BuildSamples(
+            [new WindowsWddmGpuProvider.DxgiAdapterInfo(
+                "AMD Radeon", GpuVendor.Amd, @"PCI\VEN_1002&DEV_744C", luid, 4L * 1024 * 1024 * 1024)],
+            new Dictionary<string, double>(), memory, DateTimeOffset.UnixEpoch, 1));
+
+        Assert.Null(sample.UsagePercent);
+        Assert.Equal(usedBytes, sample.DedicatedMemoryUsedBytes);
     }
 }

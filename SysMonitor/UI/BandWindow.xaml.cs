@@ -249,62 +249,48 @@ public partial class BandWindow : Window
         }
     }
 
-    private void RenderSnapshot(MonitorSnapshot snapshot)
+    private void RenderProcessorMetric(
+        TextBlock primary, TextBlock secondary,
+        bool showUsage, bool showTemperature, bool showPower,
+        double? usage, double? temperature, double? power, bool compact = false)
     {
-        // CPU
-        if (_metricVisibility.CpuUsage)
+        string temperatureText = showTemperature
+            ? temperature is { } t && double.IsFinite(t) ? $"{t:0}°" : "--°"
+            : string.Empty;
+        string powerText = showPower
+            ? power is > 0.5 && double.IsFinite(power.Value) ? $"{power:0}W" : "--W"
+            : string.Empty;
+
+        primary.Foreground = _mainTextBrush;
+        if (showUsage && usage is { } percent && double.IsFinite(percent))
         {
-            CpuValueText.Text = FormatPercent(snapshot.CpuUsagePercent);
-            CpuValueText.Foreground = GetUsageBrush(snapshot.CpuUsagePercent);
-        }
-        else if (_metricVisibility.CpuPower &&
-                 snapshot.CpuPowerWatts is double cpuOnlyPower &&
-                 double.IsFinite(cpuOnlyPower))
-        {
-            CpuValueText.Text = $"{cpuOnlyPower:0}W";
-            CpuValueText.Foreground = _mainTextBrush;
+            primary.Text = FormatPercent(percent);
+            primary.Foreground = GetUsageBrush(percent);
         }
         else
         {
-            CpuValueText.Text = FormatPercent(snapshot.CpuUsagePercent);
-            CpuValueText.Foreground = GetUsageBrush(snapshot.CpuUsagePercent);
+            primary.Text = showUsage ? "--%" : showPower ? powerText : temperatureText;
         }
 
-        bool showCpuSubMetric = _effectiveLayout?.Compact != true;
-        if (_metricVisibility.CpuTemperature && _metricVisibility.CpuPower)
+        // A submetric promoted to the primary slot must not appear twice.
+        secondary.Text = (showUsage, showTemperature, showPower) switch
         {
-            string t = snapshot.CpuTemperatureCelsius is double temp && double.IsFinite(temp)
-                ? $"{temp:0}°"
-                : "--°";
-            string p = snapshot.CpuPowerWatts is double pow && double.IsFinite(pow) && pow > 0.5
-                ? $"{pow:0}W"
-                : "--W";
-            CpuTemperatureText.Text = $"{t} {p}";
-            CpuTemperatureText.Visibility = showCpuSubMetric ? Visibility.Visible : Visibility.Collapsed;
-        }
-        else if (_metricVisibility.CpuTemperature)
-        {
-            CpuTemperatureText.Text = snapshot.CpuTemperatureCelsius is double cpuTemperature &&
-                                      double.IsFinite(cpuTemperature)
-                ? $"{cpuTemperature:0}°"
-                : "--°";
-            CpuTemperatureText.Visibility = showCpuSubMetric ? Visibility.Visible : Visibility.Collapsed;
-        }
-        else if (_metricVisibility.CpuPower)
-        {
-            CpuTemperatureText.Text = snapshot.CpuPowerWatts is double cpuPower &&
-                                      double.IsFinite(cpuPower) &&
-                                      cpuPower > 0.5
-                ? $"{cpuPower:0}W"
-                : "--W";
-            CpuTemperatureText.Visibility = showCpuSubMetric ? Visibility.Visible : Visibility.Collapsed;
-        }
-        else
-        {
-            CpuTemperatureText.Text = string.Empty;
-            CpuTemperatureText.Visibility = Visibility.Collapsed;
-        }
-        CpuTemperatureText.Foreground = _mainTextBrush;
+            (true, true, true) => $"{temperatureText} {powerText}",
+            (_, true, true) or (true, true, false) => temperatureText,
+            (true, false, true) => powerText,
+            _ => string.Empty
+        };
+        secondary.Visibility = !compact && secondary.Text.Length != 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        secondary.Foreground = _mainTextBrush;
+    }
+
+    private void RenderSnapshot(MonitorSnapshot snapshot)
+    {
+        RenderProcessorMetric(CpuValueText, CpuTemperatureText,
+            _metricVisibility.CpuUsage, _metricVisibility.CpuTemperature, _metricVisibility.CpuPower,
+            snapshot.CpuUsagePercent, snapshot.CpuTemperatureCelsius, snapshot.CpuPowerWatts,
+            _effectiveLayout?.Compact == true);
 
         // Memory
         double usedGb = Math.Max(0L, snapshot.MemoryUsedBytes) / (1024d * 1024d * 1024d);
@@ -331,65 +317,11 @@ public partial class BandWindow : Window
         }
         MemoryCapacityText.Foreground = _mainTextBrush;
 
-        // GPU
+        RenderProcessorMetric(GpuValueText, GpuTemperatureText,
+            _metricVisibility.GpuUsage, _metricVisibility.GpuTemperature, _metricVisibility.GpuPower,
+            snapshot.Gpu?.UsagePercent, snapshot.Gpu?.TemperatureCelsius, snapshot.Gpu?.PowerWatts);
         if (snapshot.Gpu is { } gpu)
         {
-            if (_metricVisibility.GpuUsage)
-            {
-                if (gpu.UsagePercent is { } gpuUsage && double.IsFinite(gpuUsage))
-                {
-                    GpuValueText.Text = FormatPercent(gpuUsage);
-                    GpuValueText.Foreground = GetUsageBrush(gpuUsage);
-                }
-                else
-                {
-                    GpuValueText.Text = "--%";
-                    GpuValueText.Foreground = _mainTextBrush;
-                }
-            }
-            else if (_metricVisibility.GpuPower &&
-                     gpu.PowerWatts is double gpuPower &&
-                     double.IsFinite(gpuPower) &&
-                     gpuPower > 0.5)
-            {
-                GpuValueText.Text = $"{gpuPower:0}W";
-                GpuValueText.Foreground = _mainTextBrush;
-            }
-            else
-            {
-                GpuValueText.Text = gpu.UsagePercent is { } gpuUsage && double.IsFinite(gpuUsage) ? FormatPercent(gpuUsage) : "--%";
-                GpuValueText.Foreground = gpu.UsagePercent is { } gUsage && double.IsFinite(gUsage) ? GetUsageBrush(gUsage) : _mainTextBrush;
-            }
-
-            if (_metricVisibility.GpuTemperature && _metricVisibility.GpuPower)
-            {
-                string t = gpu.TemperatureCelsius is { } gTemp && double.IsFinite(gTemp) ? $"{gTemp:0}°" : "--°";
-                string p = gpu.PowerWatts is { } gPow && double.IsFinite(gPow) && gPow > 0.5 ? $"{gPow:0}W" : "--W";
-                GpuTemperatureText.Text = $"{t} {p}";
-                GpuTemperatureText.Visibility = Visibility.Visible;
-            }
-            else if (_metricVisibility.GpuTemperature)
-            {
-                GpuTemperatureText.Text = gpu.TemperatureCelsius is { } gpuTemperature &&
-                                          double.IsFinite(gpuTemperature)
-                    ? $"{gpuTemperature:0}°"
-                    : "--°";
-                GpuTemperatureText.Visibility = Visibility.Visible;
-            }
-            else if (_metricVisibility.GpuPower)
-            {
-                GpuTemperatureText.Text = gpu.PowerWatts is { } gpuPower && double.IsFinite(gpuPower) && gpuPower > 0.5
-                    ? $"{gpuPower:0}W"
-                    : "--W";
-                GpuTemperatureText.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                GpuTemperatureText.Text = string.Empty;
-                GpuTemperatureText.Visibility = Visibility.Collapsed;
-            }
-            GpuTemperatureText.Foreground = _mainTextBrush;
-
             string tooltip = gpu.Name;
             if (gpu.TemperatureCelsius is { } tooltipTemperature && double.IsFinite(tooltipTemperature))
             {
@@ -403,32 +335,6 @@ public partial class BandWindow : Window
         }
         else
         {
-            // Keep the slot stable during the five-sample disappearance grace
-            // period, but never leave stale telemetry on screen.
-            GpuValueText.Text = !_metricVisibility.GpuUsage && _metricVisibility.GpuPower ? "--W" : "--%";
-            GpuValueText.Foreground = _mainTextBrush;
-            if (_metricVisibility.GpuTemperature && _metricVisibility.GpuPower)
-            {
-                GpuTemperatureText.Text = "--° --W";
-                GpuTemperatureText.Visibility = Visibility.Visible;
-            }
-            else if (_metricVisibility.GpuTemperature)
-            {
-                GpuTemperatureText.Text = "--°";
-                GpuTemperatureText.Visibility = Visibility.Visible;
-            }
-            else if (_metricVisibility.GpuPower)
-            {
-                GpuTemperatureText.Text = "--W";
-                GpuTemperatureText.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                GpuTemperatureText.Text = string.Empty;
-                GpuTemperatureText.Visibility = Visibility.Collapsed;
-            }
-
-            GpuTemperatureText.Foreground = _mainTextBrush;
             GpuValueText.ToolTip = null;
         }
 
@@ -561,8 +467,7 @@ public partial class BandWindow : Window
             precedingSeparators[metric].Visibility = Visibility.Visible;
         }
 
-        CpuTemperatureText.Visibility = !layout.Compact &&
-            (_metricVisibility.CpuTemperature || _metricVisibility.CpuPower)
+        CpuTemperatureText.Visibility = !layout.Compact && CpuTemperatureText.Text.Length != 0
             ? Visibility.Visible
             : Visibility.Collapsed;
         return true;
@@ -1501,7 +1406,7 @@ public partial class BandWindow : Window
     private static string FormatRate(double bytesPerSecond)
     {
         double value = double.IsFinite(bytesPerSecond) ? Math.Max(0, bytesPerSecond) : 0;
-        string[] units = { "B/s", "K/s", "M/s", "G/s" };
+        ReadOnlySpan<string> units = ["B/s", "K/s", "M/s", "G/s"];
         int unit = 0;
         while (value >= 1024 && unit < units.Length - 1)
         {

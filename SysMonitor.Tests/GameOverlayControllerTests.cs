@@ -88,6 +88,27 @@ public sealed class GameOverlayControllerTests
     }
 
     [Fact]
+    public async Task InvalidationBeforeQueuedHideCannotKeepTheWindowOnScreen()
+    {
+        var target = new ForegroundWindowCandidate(new nint(9), 99, DateTimeOffset.UtcNow.AddMinutes(-1),
+            "game", "GameWindow", true, true, false);
+        var tracker = new ForegroundTargetTracker(new RepeatingSource(target), 999, delay: (_, _) => Task.CompletedTask);
+        var view = new FakeView();
+        var queue = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        await using var controller = new GameOverlayController(
+            new ImmediateFrameProvider(), new FakeMonitorService(), tracker, view, queue.Enqueue);
+
+        await controller.ToggleFromTrayAsync();
+        while (queue.TryDequeue(out var show)) show();
+        Assert.True(view.Visible);
+        await controller.HideAsync();
+        view.RaiseTargetInvalidated();
+        while (queue.TryDequeue(out var hide)) hide();
+        Assert.False(controller.DesiredVisible);
+        Assert.False(view.Visible);
+    }
+
+    [Fact]
     public async Task TargetInvalidated_KeepsOverlayVisibleWhenDesiredVisible()
     {
         DateTimeOffset started = DateTimeOffset.UtcNow.AddMinutes(-1);
@@ -173,12 +194,14 @@ public sealed class GameOverlayControllerTests
             delay: (_, _) => Task.CompletedTask);
         var provider = new BlockingSecondStartFrameProvider();
         var view = new FakeView();
+        var monitor = new FakeMonitorService();
         await using var controller = new GameOverlayController(
             provider,
-            new FakeMonitorService(),
+            monitor,
             tracker,
             view,
-            action => action());
+            action => action(),
+            TimeSpan.FromMilliseconds(100));
 
         await controller.ToggleFromTrayAsync();
         Assert.Equal(first.WindowHandle, view.Target?.WindowHandle);
@@ -191,8 +214,15 @@ public sealed class GameOverlayControllerTests
         Assert.Null(view.LastFrame.FramesPerSecond);
         Assert.True(view.Visible);
 
+        // A hardware tick can arrive while the new provider is still draining
+        // the old process. The hardware updates but its old 60 FPS must not.
+        monitor.Emit(42);
+        await WaitUntilAsync(() => view.LastSequence == 42);
+        Assert.Equal(GameOverlayFrameStatus.Starting, view.LastFrame.Status);
+        Assert.Null(view.LastFrame.FramesPerSecond);
+
         provider.ReleaseSecondStart.TrySetResult();
-        await Task.Delay(50);
+        await WaitUntilAsync(() => view.LastFrame.FramesPerSecond == 60);
         await controller.HideAsync();
     }
 
@@ -376,12 +406,13 @@ public sealed class GameOverlayControllerTests
 
     private sealed class FakeMonitorService : IMonitorService
     {
-        public event EventHandler<MonitorSnapshot>? SnapshotUpdated
+        public event EventHandler<MonitorSnapshot>? SnapshotUpdated;
+        public MonitorSnapshot Latest { get; private set; } = MonitorSnapshot.Empty;
+        public void Emit(long sequence)
         {
-            add { }
-            remove { }
+            Latest = MonitorSnapshot.Empty with { Sequence = sequence };
+            SnapshotUpdated?.Invoke(this, Latest);
         }
-        public MonitorSnapshot Latest => MonitorSnapshot.Empty;
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task StopAsync() => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -394,13 +425,18 @@ public sealed class GameOverlayControllerTests
         public bool Visible { get; private set; }
         public int ShowCalls { get; private set; }
         public ForegroundTarget? Target { get; private set; }
+        public long LastSequence { get; private set; }
         public GameOverlayFrameSnapshot LastFrame { get; private set; } =
             GameOverlayFrameSnapshot.Unavailable;
         public void SetTarget(ForegroundTarget? target) => Target = target;
         public void UpdateMetrics(
             MonitorSnapshot monitor,
             GameOverlayFrameSnapshot frame,
-            double? currentFrequencyMegahertz = null) => LastFrame = frame;
+            double? currentFrequencyMegahertz = null)
+        {
+            LastFrame = frame;
+            LastSequence = monitor.Sequence;
+        }
         public void ShowWithoutActivation() { Visible = true; ShowCalls++; }
         public void HideOverlay() => Visible = false;
         public void RaiseTargetInvalidated() => TargetInvalidated?.Invoke(this, EventArgs.Empty);

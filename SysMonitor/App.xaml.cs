@@ -38,8 +38,8 @@ public partial class App : System.Windows.Application
     private readonly ThemeCatalogService _themeCatalog = new();
     private readonly ThemeResourceApplier _themeResourceApplier = new();
     private readonly MetricHistoryBuffer _metricHistory = new();
-    private readonly RtssLegacyCompatibilityService _rtssLegacyCompatibilityService =
-        RtssLegacyCompatibilityService.CreateDefault();
+    private readonly Lazy<RtssLegacyCompatibilityService> _rtssLegacyCompatibilityService =
+        new(() => RtssLegacyCompatibilityService.CreateDefault());
     private Mutex? _singleInstanceMutex;
     private EventWaitHandle? _showPanelEvent;
     private EventWaitHandle? _exitForUpdateEvent;
@@ -451,13 +451,13 @@ public partial class App : System.Windows.Application
         }
 
         _bandWindow?.UpdateSnapshot(snapshot);
-        _detailWindow?.UpdateSnapshot(snapshot);
         if (_detailWindow is
             {
                 IsVisible: true,
                 WindowState: not WindowState.Minimized
             } visibleDetail)
         {
+            visibleDetail.UpdateSnapshot(snapshot);
             visibleDetail.UpdateHistory(_metricHistory.Snapshot());
         }
     }
@@ -936,7 +936,7 @@ public partial class App : System.Windows.Application
             return _detailWindow;
         }
 
-        var detail = new DetailWindow();
+        var detail = new DetailWindow(_settings);
         if (_currentTheme is { } theme)
         {
             detail.ApplyTheme(theme);
@@ -945,6 +945,7 @@ public partial class App : System.Windows.Application
         detail.SetPawnIoMissing(_pawnIoMissing);
         detail.PinChanged += OnDetailPinChanged;
         detail.HideRequested += OnDetailHideRequested;
+        detail.ResizeCompleted += OnDetailResizeCompleted;
         detail.PawnIoSetupRequested += OnPawnIoSetupRequested;
         detail.LocationChanged += OnDetailLocationChanged;
 
@@ -984,6 +985,20 @@ public partial class App : System.Windows.Application
         _trayIcon?.SetPanelVisible(false);
     }
 
+    private void OnDetailResizeCompleted(object? sender, System.Windows.Size size)
+    {
+        if (sender != _detailWindow || _isExiting)
+        {
+            return;
+        }
+
+        PatchSettings(settings =>
+        {
+            settings.PanelWidth = size.Width;
+            settings.PanelHeight = size.Height;
+        });
+    }
+
     private void OnDetailLocationChanged(object? sender, EventArgs e)
     {
         if (_detailWindow is { IsVisible: true, WindowState: WindowState.Normal })
@@ -995,8 +1010,13 @@ public partial class App : System.Windows.Application
 
     private void OnTrayPinToggled(bool pinned)
     {
+        if (_detailWindow is { } detail && detail.IsPinned != pinned)
+        {
+            detail.SetPinned(pinned); // PinChanged persists the new value.
+            return;
+        }
+
         _settings.PanelTopmost = pinned;
-        _detailWindow?.SetPinned(pinned);
         _trayIcon?.SetPinned(pinned);
         PatchSettings(settings => settings.PanelTopmost = pinned);
     }
@@ -1124,6 +1144,7 @@ public partial class App : System.Windows.Application
                 window,
                 ResolveGameOverlaySamplingInterval(_settings.GameOverlaySampling));
             controller.StateChanged += OnGameOverlayStateChanged;
+            window.IsVisibleChanged += OnGameOverlayVisibilityChanged;
 
             _gameOverlayFrameProvider = frameProvider;
             _gameOverlayWindow = window;
@@ -1136,6 +1157,7 @@ public partial class App : System.Windows.Application
             if (controller is not null)
             {
                 controller.StateChanged -= OnGameOverlayStateChanged;
+                if (window is not null) window.IsVisibleChanged -= OnGameOverlayVisibilityChanged;
                 try
                 {
                     controller.DisposeAsync().AsTask().GetAwaiter().GetResult();
@@ -1174,23 +1196,6 @@ public partial class App : System.Windows.Application
         bool visible = _gameOverlayController?.DesiredVisible == true;
         _trayIcon?.SetGameOverlayState(visible, available: true);
         UpdateDetailedHudTelemetry();
-
-        if (visible && _gameOverlayController?.CurrentTarget is { ExecutablePath: { Length: > 0 } exePath } target)
-        {
-            _ = Task.Run(() =>
-            {
-                try
-                {
-                    if (_rtssLegacyCompatibilityService.TryAutoEnableForExecutable(exePath, out _))
-                    {
-                        BandDiagnostics.Log($"auto-configured legacy RTSS compatibility for {Path.GetFileName(exePath)}");
-                    }
-                }
-                catch
-                {
-                }
-            });
-        }
     }
 
     private void CreateControlEvents()
@@ -1341,12 +1346,16 @@ public partial class App : System.Windows.Application
         double normalized = double.IsFinite(positionPercent)
             ? Math.Clamp(positionPercent, 0, 100)
             : 50d;
-        _settings.GameOverlayHorizontalPositionPercent = normalized;
-        _settings.GameOverlayMonitorPositions?.Clear();
+        OverlayMonitorIdentity? current = _gameOverlayWindow is { } overlay &&
+            overlay.TryGetCurrentMonitorIdentity(out OverlayMonitorIdentity monitor) ? monitor : null;
         PatchSettings(settings =>
         {
             settings.GameOverlayHorizontalPositionPercent = normalized;
-            settings.GameOverlayMonitorPositions = [];
+            if (current is { } identity)
+            {
+                settings.GameOverlayMonitorPositions = GameOverlayWindow.BuildPreviewMonitorPositions(
+                    settings.GameOverlayMonitorPositions, identity, false, 0, 0);
+            }
         });
         _gameOverlayWindow?.SetHorizontalPositionPercent(_settings.GameOverlayHorizontalPositionPercent);
         _gameOverlayWindow?.SetMonitorPositions(_settings.GameOverlayMonitorPositions);
@@ -1363,10 +1372,18 @@ public partial class App : System.Windows.Application
         UpdateDetailedHudTelemetry();
     }
 
-    private void UpdateDetailedHudTelemetry() =>
+    private void OnGameOverlayVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e) =>
+        UpdateDetailedHudTelemetry();
+
+    private void UpdateDetailedHudTelemetry()
+    {
+        bool detailed = _gameOverlayController is { DesiredVisible: true, IsVisible: true } &&
+            string.Equals(_settings.GameOverlayPreset, "detailed", StringComparison.OrdinalIgnoreCase);
+        var metrics = _settings.GameOverlayMetrics;
         _monitorService?.SetDetailedTelemetryEnabled(
-            _gameOverlayController?.DesiredVisible == true &&
-            string.Equals(_settings.GameOverlayPreset, "detailed", StringComparison.OrdinalIgnoreCase));
+            cpu: detailed && metrics?.Cpu != false && metrics?.CpuFrequency != false,
+            memory: detailed && metrics?.Memory != false && metrics?.MemoryFrequency != false);
+    }
 
     private void OnGameOverlayMetricsChanged(GameOverlayMetricVisibility metrics)
     {
@@ -1376,6 +1393,7 @@ public partial class App : System.Windows.Application
         GameOverlayMetricVisibility effective =
             _settings.GameOverlayMetrics?.ToEffective() ?? new GameOverlayMetricVisibility();
         _gameOverlayWindow?.SetLayout(_settings.GameOverlayPreset, effective);
+        UpdateDetailedHudTelemetry();
         _trayIcon?.SetGameOverlayMetrics(effective);
     }
 
@@ -1472,6 +1490,10 @@ public partial class App : System.Windows.Application
                 request.ExactEnabled,
                 request.X,
                 request.Y);
+        if (!request.ExactEnabled && request.HorizontalPositionPercent is double percent)
+        {
+            _gameOverlayWindow.SetHorizontalPositionPercent(percent);
+        }
         _gameOverlayWindow.SetMonitorPositions(previewPositions);
         _gameOverlaySettingsWindow?.SetPreviewStatus(
             _localizationService.GetString("HudPreviewActive"));
@@ -1527,7 +1549,7 @@ public partial class App : System.Windows.Application
         var targets = new List<LegacyFpsTargetView>();
         var knownPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         IReadOnlyList<RtssManagedTargetSummary> managedTargets =
-            _rtssLegacyCompatibilityService.EnumerateManagedTargets();
+            _rtssLegacyCompatibilityService.Value.EnumerateManagedTargets();
         string? preferredPath = null;
 
         if (_explicitGameOverlayTarget is { ExecutablePath: { Length: > 0 } explicitPath })
@@ -1535,7 +1557,7 @@ public partial class App : System.Windows.Application
             RtssManagedTargetSummary? managedStatus = managedTargets.FirstOrDefault(candidate =>
                 string.Equals(candidate.ExecutablePath, explicitPath, StringComparison.OrdinalIgnoreCase));
             RtssCompatibilityResult? queriedStatus = managedStatus is null
-                ? _rtssLegacyCompatibilityService.Query(explicitPath)
+                ? _rtssLegacyCompatibilityService.Value.Query(explicitPath)
                 : null;
             targets.Add(new LegacyFpsTargetView(
                 BuildLegacyTargetDisplayName(_explicitGameOverlayTarget.ProcessName, explicitPath),
@@ -1577,7 +1599,8 @@ public partial class App : System.Windows.Application
                 _gameOverlayWindow.TryGetCurrentCoordinateContext(out OverlaySettingsCoordinateContext coordinateContext)
                     ? coordinateContext
                     : null,
-            _settings.GameOverlayHorizontalPositionPercent);
+            _settings.GameOverlayHorizontalPositionPercent,
+            gameSafeMode: _sessionGameSafeMode || _settings.GameSafeMode);
     }
 
     private static string BuildLegacyTargetDisplayName(string? executableName, string? executablePath)
@@ -1621,13 +1644,11 @@ public partial class App : System.Windows.Application
             positionIdentity = currentIdentity;
         }
 
-        if (request.LegacyChanged && !string.IsNullOrWhiteSpace(request.LegacyExecutablePath))
+        if (request.LegacyChanged && request.LegacyEnabled &&
+            (_sessionGameSafeMode || _settings.GameSafeMode))
         {
-            if (_sessionGameSafeMode)
-            {
-                ResetGameOverlayPreviewAfterFailedApply(reloadConfiguration: false);
-                return false;
-            }
+            ResetGameOverlayPreviewAfterFailedApply(reloadConfiguration: true);
+            return false;
         }
 
         if (positionIdentity is OverlayMonitorIdentity originallySelected &&
@@ -1670,35 +1691,18 @@ public partial class App : System.Windows.Application
 
         if (positionIdentity is OverlayMonitorIdentity identity)
         {
-            RemoveOverlayMonitorPosition(identity);
-            if (request.PositionChange == GameOverlayPositionChange.Reset)
+            bool exact = request.PositionChange == GameOverlayPositionChange.Set;
+            int positionX = request.PositionX.GetValueOrDefault();
+            int positionY = request.PositionY.GetValueOrDefault();
+            if (exact && _gameOverlayWindow is not null &&
+                _gameOverlayWindow.TryClampCurrentExactPosition(positionX, positionY, out int clampedX, out int clampedY))
             {
-                _settings.GameOverlayMonitorPositions?.Clear();
+                positionX = clampedX;
+                positionY = clampedY;
             }
-            else if (request.PositionChange == GameOverlayPositionChange.Set &&
-                request.PositionX is int positionX &&
-                request.PositionY is int positionY)
-            {
-                if (_gameOverlayWindow is not null &&
-                    _gameOverlayWindow.TryClampCurrentExactPosition(positionX, positionY, out int clampedX, out int clampedY))
-                {
-                    positionX = clampedX;
-                    positionY = clampedY;
-                }
-                (_settings.GameOverlayMonitorPositions ??= []).Add(
-                    new GameOverlayMonitorPositionSettings
-                    {
-                        StableMonitorId = identity.StableMonitorId,
-                        GdiDeviceName = identity.GdiDeviceName,
-                        IsFallbackIdentity = identity.IsFallback,
-                        Left = identity.Bounds.Left,
-                        Top = identity.Bounds.Top,
-                        Right = identity.Bounds.Right,
-                        Bottom = identity.Bounds.Bottom,
-                        X = positionX,
-                        Y = positionY
-                    });
-            }
+
+            _settings.GameOverlayMonitorPositions = GameOverlayWindow.BuildPreviewMonitorPositions(
+                previousMonitorPositions, identity, exact, positionX, positionY);
         }
         _settings.GameOverlayMetrics = GameOverlayMetricVisibilitySettings.FromEffective(metrics);
         _settings.GameOverlaySampling = sampling;
@@ -1732,7 +1736,7 @@ public partial class App : System.Windows.Application
         // settings failure from leaving an unrelated profile change behind.
         if (request.LegacyChanged && !string.IsNullOrWhiteSpace(request.LegacyExecutablePath))
         {
-            RtssCompatibilityResult result = _rtssLegacyCompatibilityService.SetEnabled(
+            RtssCompatibilityResult result = _rtssLegacyCompatibilityService.Value.SetEnabled(
                 request.LegacyExecutablePath,
                 request.LegacyEnabled);
             if (!result.Success)
@@ -1792,6 +1796,7 @@ public partial class App : System.Windows.Application
         _gameOverlayWindow?.SetMonitorPositions(_settings.GameOverlayMonitorPositions);
         _gameOverlayWindow?.SetLayoutMode(_settings.GameOverlayLayoutMode);
         _gameOverlayWindow?.SetLayout(_settings.GameOverlayPreset, metrics);
+        UpdateDetailedHudTelemetry();
         TimeSpan samplingInterval = ResolveGameOverlaySamplingInterval(sampling);
         _monitorService?.SetSamplingInterval(samplingInterval);
         _gameOverlayController?.SetSamplingInterval(samplingInterval);
@@ -1806,19 +1811,6 @@ public partial class App : System.Windows.Application
             "high" => TimeSpan.FromMilliseconds(500),
             _ => TimeSpan.FromSeconds(1)
         };
-
-    private void RemoveOverlayMonitorPosition(OverlayMonitorIdentity identity)
-    {
-        List<GameOverlayMonitorPositionSettings> positions =
-            _settings.GameOverlayMonitorPositions ??= [];
-        positions.RemoveAll(position => identity.IsFallback
-            ? position.IsFallbackIdentity &&
-              string.Equals(position.GdiDeviceName, identity.GdiDeviceName, StringComparison.OrdinalIgnoreCase) &&
-              position.Left == identity.Bounds.Left && position.Top == identity.Bounds.Top &&
-              position.Right == identity.Bounds.Right && position.Bottom == identity.Bounds.Bottom
-            : !position.IsFallbackIdentity &&
-              string.Equals(position.StableMonitorId, identity.StableMonitorId, StringComparison.OrdinalIgnoreCase));
-    }
 
     private static bool SameOverlayMonitorSnapshot(
         OverlayMonitorIdentity left,
@@ -2002,6 +1994,7 @@ public partial class App : System.Windows.Application
             {
                 try
                 {
+                    _gameOverlayWindow.IsVisibleChanged -= OnGameOverlayVisibilityChanged;
                     _gameOverlayWindow.Close();
                 }
                 catch (Exception exception)
@@ -2081,6 +2074,7 @@ public partial class App : System.Windows.Application
                     _detailWindow.HideRequested -= OnDetailHideRequested;
                     _detailWindow.PawnIoSetupRequested -= OnPawnIoSetupRequested;
                     _detailWindow.LocationChanged -= OnDetailLocationChanged;
+                    _detailWindow.ResizeCompleted -= OnDetailResizeCompleted;
                     _detailWindow.ForceClose();
                 }
                 catch (Exception exception)

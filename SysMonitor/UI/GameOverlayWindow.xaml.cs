@@ -141,16 +141,17 @@ public partial class GameOverlayWindow : Window, IGameOverlayView
     }
 
     internal GameOverlayPreviewState CapturePreviewState() =>
-        new(_layoutMode, CloneMonitorPositions(_monitorPositions));
+        new(_layoutMode, CloneMonitorPositions(_monitorPositions), _horizontalPositionPercent);
 
     internal void RestorePreviewState(GameOverlayPreviewState state)
     {
         ArgumentNullException.ThrowIfNull(state);
         SetLayoutMode(state.LayoutMode);
+        SetHorizontalPositionPercent(state.HorizontalPositionPercent);
         SetMonitorPositions(state.MonitorPositions);
     }
 
-    internal static IReadOnlyList<GameOverlayMonitorPositionSettings> BuildPreviewMonitorPositions(
+    internal static List<GameOverlayMonitorPositionSettings> BuildPreviewMonitorPositions(
         IEnumerable<GameOverlayMonitorPositionSettings>? baseline,
         OverlayMonitorIdentity identity,
         bool exactEnabled,
@@ -279,30 +280,29 @@ public partial class GameOverlayWindow : Window, IGameOverlayView
         out GameOverlayMonitorPositionSettings? match)
     {
         match = null;
-        List<GameOverlayMonitorPositionSettings> all = (positions ?? []).ToList();
-        var stableIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (all.Any(candidate => !candidate.IsFallbackIdentity &&
-            !stableIds.Add(candidate.StableMonitorId)))
+        if (positions is null or ICollection<GameOverlayMonitorPositionSettings> { Count: 0 })
         {
             return false;
         }
 
-        List<GameOverlayMonitorPositionSettings> candidates = all
-            .Where(candidate => identity.IsFallback
-                ? candidate.IsFallbackIdentity &&
-                  string.Equals(candidate.GdiDeviceName, identity.GdiDeviceName, StringComparison.OrdinalIgnoreCase) &&
-                  candidate.Left == identity.Bounds.Left && candidate.Top == identity.Bounds.Top &&
-                  candidate.Right == identity.Bounds.Right && candidate.Bottom == identity.Bounds.Bottom
-                : !candidate.IsFallbackIdentity &&
-                  string.Equals(candidate.StableMonitorId, identity.StableMonitorId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        if (candidates.Count != 1)
+        HashSet<string>? stableIds = null;
+        foreach (GameOverlayMonitorPositionSettings candidate in positions)
         {
-            return false;
+            if (!candidate.IsFallbackIdentity &&
+                !(stableIds ??= new(StringComparer.OrdinalIgnoreCase)).Add(candidate.StableMonitorId))
+            {
+                match = null;
+                return false;
+            }
+            if (!MatchesMonitorPosition(candidate, identity)) continue;
+            if (match is not null)
+            {
+                match = null;
+                return false;
+            }
+            match = candidate;
         }
-
-        match = candidates[0];
-        return true;
+        return match is not null;
     }
 
     private void ConfigureGridLayout()
@@ -458,19 +458,15 @@ public partial class GameOverlayWindow : Window, IGameOverlayView
         string fps = HasUsableFrameRate(frame) && frame.FramesPerSecond is double fpsValue
             ? fpsValue.ToString("0", LocalizationService.Current.ActiveCulture)
             : "--";
-        string cpu = FormatPercent(monitor.CpuUsagePercent);
-        string cpuTemperature = FormatTemperature(monitor.CpuTemperatureCelsius);
-        string gpu = FormatPercent(monitor.Gpu?.UsagePercent);
-        string gpuTemperature = FormatTemperature(monitor.Gpu?.TemperatureCelsius);
-
-        SetRow(GpuLabel, GpuValue, _metrics.Gpu,
-            horizontal ? BuildHorizontalMetricValue(gpu, gpuTemperature, _metrics.GpuPower ? monitor.Gpu?.PowerWatts : null) : BuildGpuValue(monitor, gpu, gpuTemperature));
-        SetRow(CpuLabel, CpuValue, _metrics.Cpu,
-            horizontal ? BuildHorizontalMetricValue(cpu, cpuTemperature, _metrics.CpuPower ? monitor.CpuPowerWatts : null) : BuildCpuValue(monitor, cpu, cpuTemperature));
+        SetRow(GpuLabel, GpuValue, _metrics.Gpu, _metrics.Gpu ? BuildGpuValue(monitor, horizontal) : "");
+        SetRow(CpuLabel, CpuValue, _metrics.Cpu, _metrics.Cpu ? BuildCpuValue(monitor, horizontal) : "");
         SetRow(FpsLabel, FpsValue, showFrameRate, fps);
-        SetRow(MemoryLabel, MemoryValue, _metrics.Memory, BuildMemoryValue(monitor, FormatPercent(monitor.MemoryUsagePercent)));
+        SetRow(MemoryLabel, MemoryValue, _metrics.Memory, _metrics.Memory ? BuildMemoryValue(monitor) : "");
+        string down = FormatRate(monitor.DownloadBytesPerSecond);
+        string up = FormatRate(monitor.UploadBytesPerSecond);
         SetRow(NetworkLabel, NetworkValue, _metrics.Network,
-            $"\u2193 {FormatRate(monitor.DownloadBytesPerSecond)}  \u2191 {FormatRate(monitor.UploadBytesPerSecond)}");
+            _metrics.NetworkItemOrder.FirstOrDefault() == "upload"
+                ? $"↑ {up}  ↓ {down}" : $"↓ {down}  ↑ {up}");
         if (_lastFrameRateVisible != showFrameRate)
         {
             _lastFrameRateVisible = showFrameRate;
@@ -547,9 +543,9 @@ public partial class GameOverlayWindow : Window, IGameOverlayView
     internal static string BuildHorizontalMetricValue(string usage, string temperature, double? powerWatts = null)
     {
         string baseVal = $"{(string.IsNullOrWhiteSpace(usage) ? "--" : usage)}  {(string.IsNullOrWhiteSpace(temperature) ? "--" : temperature)}";
-        if (powerWatts is double p && double.IsFinite(p))
+        if (FormatPower(powerWatts) is string power)
         {
-            return string.Format(LocalizationService.Current.ActiveCulture, "{0}  {1:0.#} W", baseVal, p);
+            return $"{baseVal}  {power}";
         }
         return baseVal;
     }
@@ -614,91 +610,88 @@ public partial class GameOverlayWindow : Window, IGameOverlayView
         }
     }
 
-    private string BuildCpuValue(MonitorSnapshot monitor, string usage, string temperature)
+    private string BuildCpuValue(MonitorSnapshot monitor, bool horizontal)
     {
-        var itemMap = new Dictionary<string, string?>(StringComparer.Ordinal);
-        if (!string.IsNullOrWhiteSpace(usage) && usage != "--") itemMap["usage"] = usage;
-        if (_metrics.CpuTemperature && !string.IsNullOrWhiteSpace(temperature) && temperature != "--") itemMap["temp"] = temperature;
-        if (_metrics.CpuPower && monitor.CpuPowerWatts is double power && double.IsFinite(power) && power > 0.5)
+        string usage = FormatPercent(monitor.CpuUsagePercent);
+        string temperature = _metrics.CpuTemperature ? FormatTemperature(monitor.CpuTemperatureCelsius) : "--";
+        double? power = _metrics.CpuPower ? monitor.CpuPowerWatts : null;
+        if (horizontal && _preset != "detailed" && _metrics.CpuTemperature &&
+            ReferenceEquals(_metrics.CpuItemOrder, SubItemDefaults.Cpu))
         {
-            itemMap["power"] = string.Format(LocalizationService.Current.ActiveCulture, "{0:0.#} W", power);
-        }
-        if (_metrics.CpuFrequency && _preset == "detailed")
-        {
-            string frequency = FormatFrequency(monitor.CpuFrequencyMhz);
-            if (!string.IsNullOrWhiteSpace(frequency) && frequency != "--") itemMap["freq"] = frequency;
+            return BuildHorizontalMetricValue(usage, temperature, power);
         }
 
-        var items = new List<string>();
+        var items = new List<string>(_metrics.CpuItemOrder.Count);
         foreach (string id in _metrics.CpuItemOrder)
         {
-            if (itemMap.TryGetValue(id, out string? val) && !string.IsNullOrWhiteSpace(val))
+            AddMetric(items, id switch
             {
-                items.Add(val);
-            }
+                "usage" => usage,
+                "temp" => temperature,
+                "power" => FormatPower(power),
+                "freq" when _metrics.CpuFrequency && _preset == "detailed" => FormatFrequency(monitor.CpuFrequencyMhz),
+                _ => null
+            });
         }
-        return items.Count > 0 ? string.Join("  ", items) : $"{usage}  {temperature}";
+        return items.Count == 0 ? "--" : string.Join("  ", items);
     }
 
-    private string BuildGpuValue(MonitorSnapshot monitor, string usage, string temperature)
+    private string BuildGpuValue(MonitorSnapshot monitor, bool horizontal)
     {
-        var itemMap = new Dictionary<string, string?>(StringComparer.Ordinal);
-        if (!string.IsNullOrWhiteSpace(usage) && usage != "--") itemMap["usage"] = usage;
-        if (_metrics.GpuTemperature && !string.IsNullOrWhiteSpace(temperature) && temperature != "--") itemMap["temp"] = temperature;
-        if (_metrics.GpuPower && monitor.Gpu?.PowerWatts is double power && double.IsFinite(power) && power > 0.5)
+        GpuSnapshot? gpu = monitor.Gpu;
+        string usage = FormatPercent(gpu?.UsagePercent);
+        string temperature = _metrics.GpuTemperature ? FormatTemperature(gpu?.TemperatureCelsius) : "--";
+        double? power = _metrics.GpuPower ? gpu?.PowerWatts : null;
+        if (horizontal && _preset != "detailed" && _metrics.GpuTemperature &&
+            ReferenceEquals(_metrics.GpuItemOrder, SubItemDefaults.Gpu))
         {
-            itemMap["power"] = string.Format(LocalizationService.Current.ActiveCulture, "{0:0.#} W", power);
-        }
-        if (_metrics.GpuClock && _preset == "detailed")
-        {
-            string frequency = FormatFrequency(monitor.Gpu?.CoreClockMhz);
-            if (!string.IsNullOrWhiteSpace(frequency) && frequency != "--") itemMap["clock"] = frequency;
-        }
-        if (_metrics.GpuMemoryClock && _preset == "detailed")
-        {
-            string memClock = FormatFrequency(monitor.Gpu?.MemoryClockMhz);
-            if (!string.IsNullOrWhiteSpace(memClock) && memClock != "--") itemMap["memClock"] = memClock;
-        }
-        if (_metrics.GpuMemory && _preset == "detailed" && monitor.Gpu?.MemoryUsedBytes is long usedMem && usedMem > 0)
-        {
-            itemMap["memUsed"] = string.Format(LocalizationService.Current.ActiveCulture, "{0:0} MB", Math.Round(usedMem / 1024d / 1024d));
+            return BuildHorizontalMetricValue(usage, temperature, power);
         }
 
-        var items = new List<string>();
+        bool detailed = _preset == "detailed";
+        var items = new List<string>(_metrics.GpuItemOrder.Count);
         foreach (string id in _metrics.GpuItemOrder)
         {
-            if (itemMap.TryGetValue(id, out string? val) && !string.IsNullOrWhiteSpace(val))
+            AddMetric(items, id switch
             {
-                items.Add(val);
-            }
+                "usage" => usage,
+                "temp" => temperature,
+                "power" => FormatPower(power),
+                "clock" when detailed && _metrics.GpuClock => FormatFrequency(gpu?.CoreClockMhz),
+                "memClock" when detailed && _metrics.GpuMemoryClock => FormatFrequency(gpu?.MemoryClockMhz),
+                "memUsed" when detailed && _metrics.GpuMemory => FormatCapacity(gpu?.MemoryUsedBytes),
+                _ => null
+            });
         }
-        return items.Count > 0 ? string.Join("  ", items) : $"{usage}  {temperature}";
+        return items.Count == 0 ? "--" : string.Join("  ", items);
     }
 
-    private string BuildMemoryValue(MonitorSnapshot monitor, string usage)
+    private string BuildMemoryValue(MonitorSnapshot monitor)
     {
-        var itemMap = new Dictionary<string, string?>(StringComparer.Ordinal);
-        if (!string.IsNullOrWhiteSpace(usage) && usage != "--") itemMap["usage"] = usage;
-        if (_metrics.MemoryFrequency && _preset == "detailed")
-        {
-            string frequency = FormatFrequency(monitor.MemoryFrequencyMhz);
-            if (!string.IsNullOrWhiteSpace(frequency) && frequency != "--") itemMap["freq"] = frequency;
-        }
-        if (monitor.MemoryUsedBytes > 0)
-        {
-            itemMap["capacity"] = string.Format(LocalizationService.Current.ActiveCulture, "{0:0} MB", Math.Round(monitor.MemoryUsedBytes / 1024d / 1024d));
-        }
-
-        var items = new List<string>();
+        var items = new List<string>(_metrics.MemoryItemOrder.Count);
         foreach (string id in _metrics.MemoryItemOrder)
         {
-            if (itemMap.TryGetValue(id, out string? val) && !string.IsNullOrWhiteSpace(val))
+            AddMetric(items, id switch
             {
-                items.Add(val);
-            }
+                "usage" => FormatPercent(monitor.MemoryUsagePercent),
+                "capacity" => FormatCapacity(monitor.MemoryUsedBytes),
+                "freq" when _metrics.MemoryFrequency && _preset == "detailed" => FormatFrequency(monitor.MemoryFrequencyMhz),
+                _ => null
+            });
         }
-        return items.Count > 0 ? string.Join("  ", items) : usage;
+        return items.Count == 0 ? "--" : string.Join("  ", items);
     }
+
+    private static void AddMetric(List<string> values, string? value)
+    {
+        if (value is not null and not "--") values.Add(value);
+    }
+
+    private static string? FormatPower(double? value) => value is > 0.5 && double.IsFinite(value.Value)
+        ? value.Value.ToString("0.#", LocalizationService.Current.ActiveCulture) + " W" : null;
+
+    private static string? FormatCapacity(long? bytes) => bytes is > 0
+        ? Math.Round(bytes.Value / 1048576d).ToString("0", LocalizationService.Current.ActiveCulture) + " MB" : null;
 
     private static string FormatPercent(double? value) => value is double percent && double.IsFinite(percent)
         ? Math.Clamp(percent, 0, 100).ToString("0", LocalizationService.Current.ActiveCulture) + "%"
@@ -925,14 +918,18 @@ public partial class GameOverlayWindow : Window, IGameOverlayView
             return;
         }
 
-        _ = SetWindowPos(
+        if (!SetWindowPos(
             overlay,
             zOrder.InsertAfter,
             placement.Left,
             placement.Top,
             placement.Width,
             placement.Height,
-            flags);
+            flags))
+        {
+            _placementApplied = false;
+            return;
+        }
         _lastAppliedPlacement = placement;
         _lastAppliedInsertAfter = zOrder.InsertAfter;
         _lastAppliedFlags = flags;

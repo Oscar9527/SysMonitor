@@ -1,9 +1,27 @@
+using SysMonitor.Services;
 using SysMonitor.UI;
 
 namespace SysMonitor.Tests;
 
 public sealed class GameOverlaySettingsLogicTests
 {
+    [Theory]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, false, false, true)]
+    [InlineData(true, true, true, true)]
+    [InlineData(false, true, true, true)]
+    [InlineData(true, true, false, false)]
+    [InlineData(false, true, false, false)]
+    public void LegacyCompatibilityRequiresConsentAndAllowsRestoringManagedProfiles(
+        bool safeMode, bool enabled, bool managed, bool expected)
+    {
+        var target = new LegacyFpsTargetView(
+            "Game", "Game.exe", enabled, managed, !enabled, enabled, RtssCompatibilityCode.Success);
+        Assert.Equal(expected, GameOverlaySettingsWindow.CanChangeLegacyProfile(target, safeMode));
+        Assert.False(GameOverlaySettingsWindow.CanChangeLegacyProfile(
+            target with { Enabled = false, Code = RtssCompatibilityCode.Conflict }, safeMode));
+    }
+
     [Fact]
     public void UnrelatedApplyDoesNotCreateExactPosition()
     {

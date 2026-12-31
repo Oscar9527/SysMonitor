@@ -74,3 +74,33 @@ internal static class GpuMonotonicClock
     internal static TimeSpan Elapsed(long start, long end) =>
         TimeSpan.FromSeconds((end - start) / (double)Stopwatch.Frequency);
 }
+
+internal static class GpuPnpIdentity
+{
+    internal static string? GetPciHardwareId(string? pnpId)
+    {
+        string? id = pnpId?.Trim();
+        if (id?.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase) != true)
+        {
+            return null;
+        }
+
+        int instanceSeparator = id.IndexOf('\\', 4);
+        return (instanceSeparator >= 0 ? id[..instanceSeparator] : id).ToUpperInvariant();
+    }
+
+    internal static string? GetInstanceId(string? pnpId)
+    {
+        string? id = pnpId?.Trim();
+        if (string.IsNullOrEmpty(id))
+        {
+            return null;
+        }
+
+        // Windows instance IDs have enumerator\device\instance components.
+        // A PCI hardware ID or a lone PCI device number identifies a model only.
+        int first = id.IndexOf('\\');
+        int second = first > 0 ? id.IndexOf('\\', first + 1) : -1;
+        return second > first + 1 && second < id.Length - 1 ? id : null;
+    }
+}

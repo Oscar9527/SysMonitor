@@ -6,7 +6,7 @@ namespace SysMonitor.Tests;
 public sealed class GpuTelemetryCoordinatorTests
 {
     [Fact]
-    public void FreshNvidiaSmiCycleSuppressesAllLhmNvidiaAdapters()
+    public void FreshNvidiaSmiCycleSuppressesUnidentifiableLhmNvidiaAdapter()
     {
         long now = 100 * Stopwatch.Frequency;
         var smi = new FakeProvider(Cycle(GpuTelemetrySource.NvidiaSmi, now, Sample("smi", GpuVendor.Nvidia, GpuTelemetrySource.NvidiaSmi, 10)));
@@ -220,6 +220,118 @@ public sealed class GpuTelemetryCoordinatorTests
         Assert.NotNull(snapshot);
         Assert.Equal("AMD Radeon(TM) Graphics", snapshot.Name);
         Assert.Equal(45, snapshot.UsagePercent);
+    }
+
+    [Fact]
+    public void ActiveWddmAmdAdapterIsNotMaskedByAnotherAmdModelInAdlx()
+    {
+        long now = 100 * Stopwatch.Frequency;
+        var adlx = Sample("AMD iGPU", GpuVendor.Amd, GpuTelemetrySource.AmdAdlx, 5) with
+        {
+            HardwareId = @"PCI\VEN_1002&DEV_1638&SUBSYS_12341002&REV_C5",
+        };
+        var wddm = Sample("AMD dGPU", GpuVendor.Amd, GpuTelemetrySource.WindowsWddm, 82) with
+        {
+            HardwareId = @"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002&REV_C8",
+        };
+        var coordinator = new GpuTelemetryCoordinator(
+            new FakeProvider(null),
+            new FakeProvider(Cycle(GpuTelemetrySource.AmdAdlx, now, adlx)),
+            new FakeProvider(Cycle(GpuTelemetrySource.WindowsWddm, now, wddm)),
+            new FakeProvider(null));
+
+        Assert.Equal("AMD dGPU", coordinator.Read(now)!.Name);
+    }
+
+    [Fact]
+    public void MatchingPciModelCannotOverrideConflictingPnpInstances()
+    {
+        long now = 100 * Stopwatch.Frequency;
+        const string model = @"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002&REV_C8";
+        var adlx = Sample("ADLX first card", GpuVendor.Amd, GpuTelemetrySource.AmdAdlx, 75) with
+        {
+            HardwareId = model,
+            PnpDeviceId = model + @"\6&1234567&0&00000008",
+            TemperatureCelsius = null,
+        };
+        var other = Sample("LHM second card", GpuVendor.Amd, GpuTelemetrySource.LibreHardwareMonitor, 66) with
+        {
+            HardwareId = model,
+            PnpDeviceId = model + @"\6&2345678&0&00000009",
+            TemperatureCelsius = 89,
+        };
+        var lhm = new FakeProvider(Cycle(GpuTelemetrySource.LibreHardwareMonitor, now, other));
+        var coordinator = new GpuTelemetryCoordinator(
+            new FakeProvider(null),
+            new FakeProvider(Cycle(GpuTelemetrySource.AmdAdlx, now, adlx)),
+            new FakeProvider(null), lhm);
+
+        var snapshot = coordinator.Read(now)!;
+        Assert.Equal("ADLX first card", snapshot.Name);
+        Assert.Null(snapshot.TemperatureCelsius);
+
+        lhm.Latest = Cycle(GpuTelemetrySource.LibreHardwareMonitor, now + 1, other with { UsagePercent = 93 });
+        Assert.Equal("ADLX first card", coordinator.Read(now + 1)!.Name);
+        Assert.Equal("LHM second card", coordinator.Read(now + 2)!.Name);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(1d)]
+    public void AmbiguousSameModelWddmUsageIsShownWithoutBorrowingAdlxTemperature(double? adlxUsage)
+    {
+        long now = 100 * Stopwatch.Frequency;
+        const string model = @"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002&REV_C8";
+        var adlx = Sample("ADLX card", GpuVendor.Amd, GpuTelemetrySource.AmdAdlx, adlxUsage) with
+        {
+            HardwareId = model,
+        };
+        var usedCard = Sample("WDDM measured card", GpuVendor.Amd, GpuTelemetrySource.WindowsWddm, 63) with
+        {
+            HardwareId = model,
+            TemperatureCelsius = null,
+        };
+        var otherCard = usedCard with { StableId = "other", Name = "WDDM other card", UsagePercent = null };
+        var coordinator = new GpuTelemetryCoordinator(
+            new FakeProvider(null),
+            new FakeProvider(Cycle(GpuTelemetrySource.AmdAdlx, now, adlx)),
+            new FakeProvider(Cycle(GpuTelemetrySource.WindowsWddm, now, usedCard, otherCard)),
+            new FakeProvider(null));
+
+        var snapshot = coordinator.Read(now)!;
+        Assert.Equal("WDDM measured card", snapshot.Name);
+        Assert.Equal(63, snapshot.UsagePercent);
+        Assert.Null(snapshot.TemperatureCelsius);
+    }
+
+    [Fact]
+    public void PartialAdlxSampleUsesValidWddmMetricsOnlyForMatchingAdapter()
+    {
+        long now = 100 * Stopwatch.Frequency;
+        const string model = @"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002&REV_C8";
+        var adlx = Sample("ADLX card", GpuVendor.Amd, GpuTelemetrySource.AmdAdlx, double.NaN) with
+        {
+            HardwareId = model,
+            DedicatedMemoryUsedBytes = -1,
+        };
+        var wddm = Sample("WDDM card", GpuVendor.Amd, GpuTelemetrySource.WindowsWddm, 34) with
+        {
+            HardwareId = model,
+            DedicatedMemoryUsedBytes = 2048,
+        };
+        var adlxProvider = new FakeProvider(Cycle(GpuTelemetrySource.AmdAdlx, now, adlx));
+        var coordinator = new GpuTelemetryCoordinator(
+            new FakeProvider(null), adlxProvider,
+            new FakeProvider(Cycle(GpuTelemetrySource.WindowsWddm, now, wddm)),
+            new FakeProvider(null));
+
+        var snapshot = coordinator.Read(now)!;
+        Assert.Equal("ADLX card", snapshot.Name);
+        Assert.Equal(34, snapshot.UsagePercent);
+        Assert.Equal(2048, snapshot.MemoryUsedBytes);
+
+        adlxProvider.Latest = Cycle(GpuTelemetrySource.AmdAdlx, now + 1);
+        Assert.Equal("WDDM card", coordinator.Read(now + 1)!.Name);
     }
 
     private static GpuProviderCycle Cycle(

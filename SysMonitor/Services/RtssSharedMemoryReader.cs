@@ -65,38 +65,41 @@ internal static class RtssSharedMemoryParser
             SharedMemoryParsing.TryReadUInt32(data, offset + 276, out uint frames);
             SharedMemoryParsing.TryReadUInt32(data, offset + 280, out uint frameTimeMicroseconds);
 
-            if (unchecked(tickCount - time1) > MaximumSampleAgeMilliseconds)
+            uint rollingTenths = 0;
+            if (entrySize >= RollingFpsEntrySize)
             {
-                return SharedMemoryValue.Missing("RTSS target sample is stale");
+                SharedMemoryParsing.TryReadUInt32(data, offset + RollingFpsOffset, out rollingTenths);
             }
 
-            // 1. Check authoritative rolling FPS first (calculated directly by RTSS statistics engine)
-            if (entrySize >= RollingFpsEntrySize &&
-                SharedMemoryParsing.TryReadUInt32(data, offset + RollingFpsOffset, out uint rollingTenths) &&
-                TryValidateFps(rollingTenths / 10d, out double rollingFps))
-            {
-                return SharedMemoryValue.Present(rollingFps, "RTSS rolling FPS");
-            }
-
-            // 2. Check frame-time microseconds
-            if (frameTimeMicroseconds > 0 &&
-                TryValidateFps(1_000_000d / frameTimeMicroseconds, out double frameTimeFps))
-            {
-                return SharedMemoryValue.Present(frameTimeFps, "RTSS frame-time FPS");
-            }
-
-            // 3. Check frame counter with elapsed time
-            uint elapsed = unchecked(time1 - time0);
-            if (elapsed > 0 && frames > 0 &&
-                TryValidateFps(1000d * frames / elapsed, out double counterFps))
-            {
-                return SharedMemoryValue.Present(counterFps, "RTSS frame-counter FPS");
-            }
-
-            return SharedMemoryValue.Missing("RTSS target has no plausible FPS sample");
+            return ParseCounters(tickCount, time0, time1, frames, frameTimeMicroseconds, rollingTenths);
         }
 
         return SharedMemoryValue.Missing("RTSS target pid not found");
+    }
+
+    internal static SharedMemoryValue ParseCounters(
+        uint tickCount, uint time0, uint time1, uint frames, uint frameTimeMicroseconds, uint rollingTenths)
+    {
+        if (unchecked(tickCount - time1) > MaximumSampleAgeMilliseconds)
+        {
+            return SharedMemoryValue.Missing("RTSS target sample is stale");
+        }
+
+        if (TryValidateFps(rollingTenths / 10d, out double rollingFps))
+        {
+            return SharedMemoryValue.Present(rollingFps, "RTSS rolling FPS");
+        }
+        if (frameTimeMicroseconds > 0 &&
+            TryValidateFps(1_000_000d / frameTimeMicroseconds, out double frameTimeFps))
+        {
+            return SharedMemoryValue.Present(frameTimeFps, "RTSS frame-time FPS");
+        }
+
+        uint elapsed = unchecked(time1 - time0);
+        return elapsed > 0 && frames > 0 &&
+            TryValidateFps(1000d * frames / elapsed, out double counterFps)
+            ? SharedMemoryValue.Present(counterFps, "RTSS frame-counter FPS")
+            : SharedMemoryValue.Missing("RTSS target has no plausible FPS sample");
     }
 
     private static bool TryValidateFps(double value, out double fps)
@@ -133,9 +136,12 @@ internal sealed class RtssSharedMemoryReader : IRtssFrameSource
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
                     SharedMemoryValue? result = TryReadStableEntry(view, capacity, processId);
-                    if (result is SharedMemoryValue value && value.HasValue)
+                    // Only retry a torn read. Re-reading a stable missing PID
+                    // or expired sample three times cannot make it current.
+                    if (result is SharedMemoryValue value)
                     {
-                        return value;
+                        if (value.HasValue) return value;
+                        break;
                     }
                 }
             }
@@ -148,86 +154,56 @@ internal sealed class RtssSharedMemoryReader : IRtssFrameSource
         return SharedMemoryValue.Missing("RTSS mapping unavailable or target not hooked");
     }
 
-    private static SharedMemoryValue? TryReadStableEntry(
-        MemoryMappedViewAccessor view,
-        long capacity,
-        int processId)
+    internal static SharedMemoryValue? TryReadStableEntry(
+        MemoryMappedViewAccessor view, long capacity, int processId)
     {
-        byte[] header = ReadBytes(view, 0, RtssSharedMemoryParser.HeaderSize);
-        if (header.Length < RtssSharedMemoryParser.HeaderSize ||
-            !SharedMemoryParsing.TryReadUInt32(header, 0, out uint signature) ||
-            signature != RtssSharedMemoryParser.Signature ||
-            !SharedMemoryParsing.TryReadUInt32(header, 4, out uint version) ||
-            (version >> 16) != 2 ||
-            !SharedMemoryParsing.TryReadUInt32(header, 8, out uint entrySize) ||
-            !SharedMemoryParsing.TryReadUInt32(header, 12, out uint arrayOffset) ||
-            !SharedMemoryParsing.TryReadUInt32(header, 16, out uint entryCount) ||
+        if (processId <= 0 || capacity < RtssSharedMemoryParser.HeaderSize || capacity > view.Capacity)
+        {
+            return SharedMemoryValue.Missing("invalid RTSS target or mapping");
+        }
+
+        uint signature = view.ReadUInt32(0);
+        uint version = view.ReadUInt32(4);
+        uint entrySize = view.ReadUInt32(8);
+        uint arrayOffset = view.ReadUInt32(12);
+        uint entryCount = view.ReadUInt32(16);
+        if (signature != RtssSharedMemoryParser.Signature || (version >> 16) != 2 ||
             arrayOffset < RtssSharedMemoryParser.HeaderSize ||
             entrySize < RtssSharedMemoryParser.MinimumEntrySize ||
             entrySize > RtssSharedMemoryParser.MaximumEntrySize ||
             entryCount > RtssSharedMemoryParser.MaximumEntries ||
             !SharedMemoryParsing.TryRange(arrayOffset, entryCount, entrySize, (ulong)capacity, out _))
         {
-            var boundedHeader = new byte[RtssSharedMemoryParser.HeaderSize];
-            header.CopyTo(boundedHeader, 0);
-            return RtssSharedMemoryParser.Parse(boundedHeader, processId, CurrentTickCount());
+            return SharedMemoryValue.Missing("invalid RTSS shared-memory layout");
         }
 
         for (uint index = 0; index < entryCount; index++)
         {
-            long entryOffset = checked((long)((ulong)arrayOffset + (ulong)index * entrySize));
-            if (view.ReadUInt32(entryOffset) != (uint)processId)
-            {
-                continue;
-            }
+            long entry = arrayOffset + (long)index * entrySize;
+            if (view.ReadUInt32(entry) != (uint)processId) continue;
 
-            byte[] entry = ReadBytes(view, entryOffset, checked((int)entrySize));
-            byte[] headerAfter = ReadBytes(view, 0, RtssSharedMemoryParser.HeaderSize);
-            uint pidAfter = view.ReadUInt32(entryOffset);
-            uint time1After = view.ReadUInt32(entryOffset + 272);
-            uint rollingAfter = entrySize >= RtssSharedMemoryParser.RollingFpsEntrySize
-                ? view.ReadUInt32(entryOffset + RtssSharedMemoryParser.RollingFpsOffset)
-                : 0;
-            SharedMemoryParsing.TryReadUInt32(entry, 272, out uint capturedTime1);
-            uint capturedRolling = 0;
-            if (entrySize >= RtssSharedMemoryParser.RollingFpsEntrySize)
-            {
-                SharedMemoryParsing.TryReadUInt32(
-                    entry,
-                    RtssSharedMemoryParser.RollingFpsOffset,
-                    out capturedRolling);
-            }
-
-            if (!header.AsSpan().SequenceEqual(headerAfter) ||
-                pidAfter != (uint)processId ||
-                capturedTime1 != time1After ||
-                capturedRolling != rollingAfter)
+            // RTSS entries can be very large. Only the frame counters are
+            // needed; never copy the process name or entire entry into memory.
+            uint time1 = view.ReadUInt32(entry + 272);
+            uint time0 = view.ReadUInt32(entry + 268);
+            uint frames = view.ReadUInt32(entry + 276);
+            uint frameTime = view.ReadUInt32(entry + 280);
+            bool hasRolling = entrySize >= RtssSharedMemoryParser.RollingFpsEntrySize;
+            uint rolling = hasRolling ? view.ReadUInt32(entry + RtssSharedMemoryParser.RollingFpsOffset) : 0;
+            if (view.ReadUInt32(0) != signature || view.ReadUInt32(4) != version ||
+                view.ReadUInt32(8) != entrySize || view.ReadUInt32(12) != arrayOffset ||
+                view.ReadUInt32(16) != entryCount || view.ReadUInt32(entry) != (uint)processId ||
+                view.ReadUInt32(entry + 272) != time1 ||
+                (hasRolling && view.ReadUInt32(entry + RtssSharedMemoryParser.RollingFpsOffset) != rolling))
             {
                 return null;
             }
 
-            int compactOffset = RtssSharedMemoryParser.HeaderSize;
-            byte[] compact = new byte[checked(compactOffset + (int)entrySize)];
-            header.CopyTo(compact, 0);
-            BitConverter.GetBytes((uint)compactOffset).CopyTo(compact, 12);
-            BitConverter.GetBytes(1u).CopyTo(compact, 16);
-            entry.CopyTo(compact, compactOffset);
-            return RtssSharedMemoryParser.Parse(compact, processId, CurrentTickCount());
+            return RtssSharedMemoryParser.ParseCounters(
+                CurrentTickCount(), time0, time1, frames, frameTime, rolling);
         }
 
         return SharedMemoryValue.Missing("RTSS target pid not found");
-    }
-
-    private static byte[] ReadBytes(MemoryMappedViewAccessor view, long offset, int count)
-    {
-        var bytes = new byte[count];
-        int read = view.ReadArray(offset, bytes, 0, count);
-        if (read != count)
-        {
-            throw new IOException("Shared-memory snapshot was incomplete.");
-        }
-
-        return bytes;
     }
 
     private static uint CurrentTickCount() => unchecked((uint)Environment.TickCount64);

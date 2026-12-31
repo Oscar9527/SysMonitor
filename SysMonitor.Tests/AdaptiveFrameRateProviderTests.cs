@@ -52,7 +52,8 @@ public sealed class AdaptiveFrameRateProviderTests
 
         await provider.StartAsync(123);
         await provider.StartAsync(123);
-        await WaitUntilAsync(() => fallback.StartCount == 1, TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(() => provider.Latest.Source == FrameRateSource.PresentMon, TimeSpan.FromSeconds(3));
+        Assert.Equal(1, fallback.StartCount);
         Assert.Equal(FrameRateSource.PresentMon, provider.Latest.Source);
         Assert.Equal(77, provider.Latest.PresentFps);
 
@@ -71,6 +72,49 @@ public sealed class AdaptiveFrameRateProviderTests
         await provider.StopAsync();
         Assert.Equal(FrameRateStatus.Disabled, provider.Latest.Status);
         Assert.Equal(1, fallback.StartCount);
+    }
+
+    [Fact]
+    public async Task ClearsPreviousRtssFpsBeforeFallbackStartCompletes()
+    {
+        var rtss = new FakeRtssSource { Result = SharedMemoryValue.Present(60, "RTSS FPS") };
+        var fallback = new FakeFrameRateProvider { PauseStart = true };
+        await using var provider = new AdaptiveFrameRateProvider(rtss, fallback);
+
+        await provider.StartAsync(123);
+        Assert.Equal(60d, provider.Latest.PresentFps);
+
+        rtss.Result = SharedMemoryValue.Missing("RTSS sample expired");
+        await WaitUntilAsync(() => provider.Latest.PresentFps is null, TimeSpan.FromSeconds(2));
+        Assert.Equal(0, fallback.StartCount);
+        await fallback.StartEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Null(provider.Latest.PresentFps);
+        Assert.Equal(FrameRateStatus.WaitingForFrames, provider.Latest.Status);
+        Assert.Equal(123, provider.Latest.TargetProcessId);
+    }
+
+    [Fact]
+    public async Task CancellingActiveTargetClearsLatestFpsWithoutNeedingStop()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var rtss = new FakeRtssSource { Result = SharedMemoryValue.Present(60, "RTSS FPS") };
+        await using var provider = new AdaptiveFrameRateProvider(rtss, new FakeFrameRateProvider());
+        var disabled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        provider.SnapshotUpdated += (_, snapshot) =>
+        {
+            if (snapshot.Status == FrameRateStatus.Disabled)
+            {
+                disabled.TrySetResult();
+            }
+        };
+
+        await provider.StartAsync(123, cancellation.Token);
+        Assert.Equal(60d, provider.Latest.PresentFps);
+        cancellation.Cancel();
+        await disabled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Null(provider.Latest.PresentFps);
     }
 
     [Fact]
@@ -124,7 +168,21 @@ public sealed class AdaptiveFrameRateProviderTests
 
     private sealed class FakeRtssSource : IRtssFrameSource
     {
-        internal SharedMemoryValue Result { get; set; } = SharedMemoryValue.Missing("not found");
+        private readonly object _gate = new();
+        private SharedMemoryValue _result = SharedMemoryValue.Missing("not found");
+
+        internal SharedMemoryValue Result
+        {
+            get
+            {
+                lock (_gate) { return _result; }
+            }
+            set
+            {
+                lock (_gate) { _result = value; }
+            }
+        }
+
         public SharedMemoryValue Read(int processId) => Result;
     }
 
@@ -132,12 +190,21 @@ public sealed class AdaptiveFrameRateProviderTests
     {
         public int StartCount { get; private set; }
         public int StopCount { get; private set; }
+        public bool PauseStart { get; init; }
+        public TaskCompletionSource StartEntered { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
         public FrameRateSnapshot Latest { get; private set; } = FrameRateSnapshot.Disabled;
         public event EventHandler<FrameRateSnapshot>? SnapshotUpdated;
 
-        public Task StartAsync(int processId, CancellationToken cancellationToken = default)
+        public async Task StartAsync(int processId, CancellationToken cancellationToken = default)
         {
             StartCount++;
+            StartEntered.TrySetResult();
+            if (PauseStart)
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+
             Latest = new FrameRateSnapshot(
                 77,
                 FrameRateStatus.Active,
@@ -146,7 +213,6 @@ public sealed class AdaptiveFrameRateProviderTests
                 null,
                 FrameRateSource.PresentMon);
             SnapshotUpdated?.Invoke(this, Latest);
-            return Task.CompletedTask;
         }
 
         public Task StopAsync()

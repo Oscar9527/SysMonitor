@@ -90,23 +90,6 @@ internal sealed class AmdAdlxGpuProvider : IGpuTelemetryProvider
         return string.Equals(normalized, "1002", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static string? ExtractPnpHardwarePrefix(string? pnpString)
-    {
-        if (string.IsNullOrWhiteSpace(pnpString))
-        {
-            return null;
-        }
-
-        string trimmed = pnpString.Trim().ToUpperInvariant();
-        if (!trimmed.StartsWith("PCI\\", StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        int secondBackslash = trimmed.IndexOf('\\', 4);
-        return secondBackslash > 4 ? trimmed[..secondBackslash] : trimmed;
-    }
-
     private async Task StopCoreAsync()
     {
         _cancellation?.Cancel();
@@ -301,10 +284,9 @@ internal sealed class AmdAdlxGpuProvider : IGpuTelemetryProvider
                     {
                         ReleaseInterface(gpuListPtr);
                     }
-                }
 
-                if (samples.Count > 0)
-                {
+                    // An empty successful enumeration supersedes the old list
+                    // immediately; a failed query still lets the last data expire.
                     Volatile.Write(
                         ref _latestCycle,
                         new GpuProviderCycle(
@@ -363,15 +345,15 @@ internal sealed class AmdAdlxGpuProvider : IGpuTelemetryProvider
         string? pnpString = pnpFn(gpuPtr, out nint pnpPtr) == AdlxOk && pnpPtr != nint.Zero
             ? Marshal.PtrToStringAnsi(pnpPtr)?.Trim()
             : null;
-        string? hardwarePrefix = ExtractPnpHardwarePrefix(pnpString);
+        string? hardwarePrefix = GpuPnpIdentity.GetPciHardwareId(pnpString);
+        string? instanceId = GpuPnpIdentity.GetInstanceId(pnpString);
         long? totalVramBytes = totalVramFn(gpuPtr, out uint totalVramMb) == AdlxOk && totalVramMb > 0
             ? GpuSensorSelector.MiBToBytes(totalVramMb)
             : null;
-        string stableIdentity = !string.IsNullOrWhiteSpace(pnpString)
-            ? pnpString.ToUpperInvariant()
-            : uniqueIdFn(gpuPtr, out int uniqueId) == AdlxOk
-                ? uniqueId.ToString(CultureInfo.InvariantCulture)
-                : index.ToString(CultureInfo.InvariantCulture);
+        string stableIdentity = instanceId?.ToUpperInvariant() ??
+            (uniqueIdFn(gpuPtr, out int uniqueId) == AdlxOk
+                ? $"id/{uniqueId.ToString(CultureInfo.InvariantCulture)}"
+                : $"index/{index.ToString(CultureInfo.InvariantCulture)}");
 
         double? usagePercent = null;
         double? temperatureCelsius = null;
@@ -380,6 +362,7 @@ internal sealed class AmdAdlxGpuProvider : IGpuTelemetryProvider
         double? memoryClockMhz = null;
         long? usedVramBytes = null;
 
+        // GetCurrentGPUMetrics does not require enabling performance history tracking.
         if (getCurrentGpuMetrics(perfPtr, gpuPtr, out nint metricsPtr) == AdlxOk && metricsPtr != nint.Zero)
         {
             try
@@ -392,7 +375,8 @@ internal sealed class AmdAdlxGpuProvider : IGpuTelemetryProvider
                 var tbpFn = GetSlotDelegate<AdlxMetricsDoubleFn>(metricsPtr, 10);
                 var vramFn = GetSlotDelegate<AdlxMetricsIntFn>(metricsPtr, 12);
 
-                if (usageFn(metricsPtr, out double rawUsage) == AdlxOk && double.IsFinite(rawUsage))
+                if (usageFn(metricsPtr, out double rawUsage) == AdlxOk &&
+                    double.IsFinite(rawUsage) && rawUsage >= 0d)
                 {
                     usagePercent = Math.Clamp(rawUsage, 0d, 100d);
                 }
@@ -442,7 +426,7 @@ internal sealed class AmdAdlxGpuProvider : IGpuTelemetryProvider
             GpuVendor.Amd,
             GpuTelemetrySource.AmdAdlx,
             hardwarePrefix,
-            pnpString,
+            instanceId,
             null,
             null,
             usagePercent,

@@ -21,7 +21,7 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly object _publishLock = new();
     private FrameRateSnapshot _latest = FrameRateSnapshot.Disabled;
-    private DateTimeOffset _lastTelemetryPublishedAt = DateTimeOffset.MinValue;
+    private long? _lastTelemetryPublishedAt;
     private Process? _collector;
     private CancellationTokenSource? _readCancellation;
     private Task? _worker;
@@ -48,6 +48,7 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
             }
 
             await StopCoreAsync(publishDisabled: false).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             if (!IsLiveProcess(processId))
             {
                 Publish(new FrameRateSnapshot(
@@ -58,7 +59,7 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
                 return;
             }
 
-            int generation = unchecked(++_generation);
+            int generation = AdvanceGeneration();
             Publish(new FrameRateSnapshot(
                 null,
                 FrameRateStatus.Starting,
@@ -82,6 +83,7 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
                 return;
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             string? staleSession = PresentMonSessionState.ReadOwnedSession();
             if (staleSession is not null)
             {
@@ -90,17 +92,21 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
             }
 
             string sessionName = $"SysMonitor-{Environment.ProcessId}-{Guid.NewGuid():N}";
-            PresentMonSessionState.Register(sessionName);
             string pipeName = $"SysMonitor.PresentMon.{Guid.NewGuid():N}";
-            var pipe = new NamedPipeServerStream(
-                pipeName,
-                PipeDirection.InOut,
-                1,
-                PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous | PipeOptions.WriteThrough | PipeOptions.CurrentUserOnly);
+            NamedPipeServerStream? pipe = null;
             Process? collector = null;
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                pipe = new NamedPipeServerStream(
+                    pipeName,
+                    PipeDirection.InOut,
+                    1,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | PipeOptions.WriteThrough | PipeOptions.CurrentUserOnly);
+                PresentMonSessionState.Register(sessionName);
+                cancellationToken.ThrowIfCancellationRequested();
+
                 string corePath = Environment.ProcessPath ??
                     throw new InvalidOperationException("SysMonitor core path is unavailable.");
                 collector = Process.Start(PresentMonProcessSupport.CreateElevatedHelperStartInfo(
@@ -111,7 +117,7 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
             }
             catch (Exception exception)
             {
-                pipe.Dispose();
+                pipe?.Dispose();
                 if (collector is not null)
                 {
                     await TerminateOwnedSessionAsync(executablePath, sessionName).ConfigureAwait(false);
@@ -123,6 +129,7 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
 
                 collector?.Dispose();
                 PresentMonSessionState.Clear(sessionName);
+                cancellationToken.ThrowIfCancellationRequested();
                 Publish(new FrameRateSnapshot(
                     null,
                     FrameRateStatus.ProviderExited,
@@ -208,10 +215,7 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
             return;
         }
 
-        unchecked
-        {
-            _generation++;
-        }
+        AdvanceGeneration();
 
         Publish(new FrameRateSnapshot(
             null,
@@ -285,8 +289,10 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
             leaveOpen: true);
         var reader = new PresentMonBoundedLineReader(pipeReader);
         var aggregator = new FrameRateAggregator();
-        DateTimeOffset startedAt = DateTimeOffset.UtcNow;
+        // Expiration must not depend on NTP adjustments or a manual clock change.
+        var elapsed = Stopwatch.StartNew();
         bool headerReceived = false;
+        bool hasPublishedFps = false;
         FrameRateStatus? terminalStatus = null;
         string? detail = null;
         try
@@ -299,36 +305,9 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
             Task delayTask = Task.Delay(PollInterval, cancellationToken);
             while (!cancellationToken.IsCancellationRequested)
             {
-                Task completed = await Task.WhenAny(lineTask, delayTask)
-                    .ConfigureAwait(false);
-                if (completed != lineTask)
+                if (!lineTask.IsCompleted && !delayTask.IsCompleted)
                 {
-                    if (cancellationToken.IsCancellationRequested)
-                    {
-                        return;
-                    }
-
-                    delayTask = Task.Delay(PollInterval, cancellationToken);
-                    DateTimeOffset now = DateTimeOffset.UtcNow;
-                    double? fps = aggregator.Read(now);
-                    if (aggregator.HasReceivedFrames)
-                    {
-                        PublishIfCurrent(generation, new FrameRateSnapshot(
-                            fps,
-                            fps is null ? FrameRateStatus.Stale : FrameRateStatus.Active,
-                            processId,
-                            now), throttle: fps is not null);
-                    }
-                    else if (now - startedAt >= TimeSpan.FromSeconds(2))
-                    {
-                        PublishIfCurrent(generation, new FrameRateSnapshot(
-                            null,
-                            FrameRateStatus.NoPresentEvents,
-                            processId,
-                            now));
-                    }
-
-                    continue;
+                    await Task.WhenAny(lineTask, delayTask).ConfigureAwait(false);
                 }
 
                 if (cancellationToken.IsCancellationRequested)
@@ -336,10 +315,50 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
                     return;
                 }
 
+                // Service the poll even with buffered CSV continuously ready.
+                // Summing/selecting swap chains on every row does not improve
+                // the 250 ms publication cadence.
+                if (delayTask.IsCompleted)
+                {
+                    delayTask = Task.Delay(PollInterval, cancellationToken);
+                    TimeSpan now = elapsed.Elapsed;
+                    double? fps = aggregator.Read(now);
+                    if (fps is double availableFps)
+                    {
+                        PublishFps(availableFps);
+                    }
+                    else if (aggregator.HasReceivedFrames || now >= TimeSpan.FromSeconds(2))
+                    {
+                        PublishIfCurrent(generation, new FrameRateSnapshot(
+                            null,
+                            aggregator.HasReceivedFrames ? FrameRateStatus.Stale : FrameRateStatus.NoPresentEvents,
+                            processId,
+                            DateTimeOffset.UtcNow));
+                    }
+                }
+
+                if (!lineTask.IsCompleted)
+                {
+                    continue;
+                }
+
                 string? line = await lineTask.ConfigureAwait(false);
                 if (line is null)
                 {
                     break;
+                }
+
+                if (headerReceived && line == PresentMonHelperHost.RestartMarker)
+                {
+                    // PresentMon timestamps and swap-chain IDs restart at zero.
+                    aggregator = new FrameRateAggregator();
+                    elapsed.Restart();
+                    headerReceived = false;
+                    hasPublishedFps = false;
+                    PublishIfCurrent(generation, new FrameRateSnapshot(
+                        null, FrameRateStatus.WaitingForFrames, processId, DateTimeOffset.UtcNow));
+                    lineTask = reader.ReadLineAsync(cancellationToken);
+                    continue;
                 }
 
                 if (!headerReceived)
@@ -371,32 +390,20 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
                     break;
                 }
 
-                if (!PresentMonCsvParser.TryParseFrame(line, processId, out PresentMonFrame frame))
+                if (!PresentMonCsvParser.TryParseFrame(line, processId, out PresentMonFrame frame, includeApplication: false))
                 {
                     terminalStatus = FrameRateStatus.IncompatibleOutput;
                     detail = "PresentMon emitted an invalid CSV row.";
                     break;
                 }
 
-                if (!aggregator.Add(frame, DateTimeOffset.UtcNow))
+                TimeSpan receivedAt = elapsed.Elapsed;
+                if (aggregator.Add(frame, receivedAt, out bool canEstimateFps) &&
+                    canEstimateFps &&
+                    !hasPublishedFps &&
+                    aggregator.Read(receivedAt) is double firstFps)
                 {
-                    lineTask = reader.ReadLineAsync(cancellationToken);
-                    continue;
-                }
-
-                DateTimeOffset receivedAt = DateTimeOffset.UtcNow;
-                double? currentFps = aggregator.Read(receivedAt);
-                PublishIfCurrent(generation, new FrameRateSnapshot(
-                    currentFps,
-                    currentFps is null ? FrameRateStatus.WaitingForFrames : FrameRateStatus.Active,
-                    processId,
-                    receivedAt), throttle: currentFps is not null);
-                if (currentFps is double loggedFps)
-                {
-                    BandDiagnostics.LogRateLimited(
-                        $"presentmon-active-{processId}",
-                        $"presentmon active targetPid={processId} fps={loggedFps:0.0}",
-                        TimeSpan.FromSeconds(10));
+                    PublishFps(firstFps);
                 }
                 lineTask = reader.ReadLineAsync(cancellationToken);
             }
@@ -418,6 +425,9 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
 
         if (terminalStatus is not null)
         {
+            // The collector runs elevated; closing the pipe notifies the
+            // helper to terminate the session even if our own command cannot.
+            pipe.Dispose();
             await TerminateOwnedSessionAsync(executablePath, sessionName).ConfigureAwait(false);
             if (!await WaitForExitAsync(collector, TimeSpan.FromSeconds(2)).ConfigureAwait(false))
             {
@@ -425,15 +435,7 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
             }
         }
 
-        try
-        {
-            await collector.WaitForExitAsync(CancellationToken.None)
-                .WaitAsync(TimeSpan.FromSeconds(2))
-                .ConfigureAwait(false);
-        }
-        catch
-        {
-        }
+        await WaitForExitAsync(collector, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
 
         if (terminalStatus is null)
         {
@@ -451,24 +453,42 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
             DateTimeOffset.UtcNow,
             detail));
         BandDiagnostics.Log($"presentmon stopped targetPid={processId} status={terminalStatus} detail={detail}");
-    }
 
-    private void PublishIfCurrent(int generation, FrameRateSnapshot snapshot, bool throttle = false)
-    {
-        if (Volatile.Read(ref _generation) == generation)
+        void PublishFps(double fps)
         {
-            Publish(snapshot, throttle);
+            hasPublishedFps = true;
+            PublishIfCurrent(generation, new FrameRateSnapshot(
+                fps,
+                FrameRateStatus.Active,
+                processId,
+                DateTimeOffset.UtcNow), throttle: true);
         }
     }
 
-    private void Publish(FrameRateSnapshot snapshot, bool throttle = false)
+    private int AdvanceGeneration()
+    {
+        lock (_publishLock)
+        {
+            _lastTelemetryPublishedAt = null;
+            return unchecked(++_generation);
+        }
+    }
+
+    private void PublishIfCurrent(int generation, FrameRateSnapshot snapshot, bool throttle = false) =>
+        Publish(snapshot, throttle, generation);
+
+    private void Publish(FrameRateSnapshot snapshot, bool throttle = false, int? generation = null)
     {
         EventHandler<FrameRateSnapshot>? handler;
         lock (_publishLock)
         {
-            if (throttle &&
-                snapshot.SampledAt >= _lastTelemetryPublishedAt &&
-                snapshot.SampledAt - _lastTelemetryPublishedAt < PollInterval)
+            if (generation is int expected && expected != _generation)
+            {
+                return;
+            }
+
+            if (throttle && _lastTelemetryPublishedAt is long last &&
+                Stopwatch.GetElapsedTime(last) < PollInterval)
             {
                 return;
             }
@@ -489,7 +509,7 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
                 TimeSpan.FromSeconds(10));
             if (throttle)
             {
-                _lastTelemetryPublishedAt = snapshot.SampledAt;
+                _lastTelemetryPublishedAt = Stopwatch.GetTimestamp();
             }
 
             handler = SnapshotUpdated;
@@ -555,7 +575,8 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
                 return true;
             }
 
-            await process.WaitForExitAsync(CancellationToken.None).WaitAsync(timeout).ConfigureAwait(false);
+            using var cancellation = new CancellationTokenSource(timeout);
+            await process.WaitForExitAsync(cancellation.Token).ConfigureAwait(false);
             return true;
         }
         catch
@@ -608,17 +629,24 @@ internal sealed class PresentMonFrameRateProvider : IFrameRateProvider
                 : "PresentMon exited unexpectedly.");
     }
 
-    private static bool TryClassifyHelperError(
+    internal static bool TryClassifyHelperError(
         string line,
         out FrameRateStatus status,
         out string detail)
     {
-        const string prefix = "#SYSMONITOR-ERROR ";
+        const string prefix = PresentMonHelperHost.ErrorPrefix;
         if (!line.StartsWith(prefix, StringComparison.Ordinal))
         {
             status = default;
             detail = string.Empty;
             return false;
+        }
+
+        if (string.Equals(line, PresentMonHelperHost.InvalidCsvError, StringComparison.Ordinal))
+        {
+            status = FrameRateStatus.IncompatibleOutput;
+            detail = "PresentMon emitted an overlong CSV row.";
+            return true;
         }
 
         string diagnostic = line[prefix.Length..];

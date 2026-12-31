@@ -297,16 +297,10 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
         GpuProviderSample[] adlxSamples = adlxCycle?.Samples
             .Where(sample => sample.Vendor == GpuVendor.Amd)
             .ToArray() ?? Array.Empty<GpuProviderSample>();
-        GpuProviderSample[] wddmSamples = wddmCycle?.Samples.ToArray() ??
+        IReadOnlyList<GpuProviderSample> wddmSamples = wddmCycle?.Samples ??
                                           Array.Empty<GpuProviderSample>();
-        GpuProviderSample[] lhmSamples = lhmCycle?.Samples.ToArray() ??
+        IReadOnlyList<GpuProviderSample> lhmSamples = lhmCycle?.Samples ??
                                          Array.Empty<GpuProviderSample>();
-
-        bool nvidiaSmiOwnsNvidia = nvidiaSamples.Length > 0;
-        bool amdAdlxOwnsAmd = adlxSamples.Length > 0;
-        bool lhmHasNvidia = lhmSamples.Any(sample => sample.Vendor == GpuVendor.Nvidia);
-        bool lhmHasAmd = lhmSamples.Any(sample => sample.Vendor == GpuVendor.Amd);
-        bool lhmHasIntel = lhmSamples.Any(sample => sample.Vendor == GpuVendor.Intel);
 
         foreach (GpuProviderSample sample in nvidiaSamples)
         {
@@ -322,27 +316,24 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
             candidates.Add(merged);
         }
 
+        var retainedLhm = new List<GpuProviderSample>();
         foreach (GpuProviderSample sample in lhmSamples)
         {
-            if ((sample.Vendor == GpuVendor.Nvidia && nvidiaSmiOwnsNvidia) ||
-                (sample.Vendor == GpuVendor.Amd && amdAdlxOwnsAmd))
+            if (HasHigherPriorityOwner(sample, lhmSamples, nvidiaSamples) ||
+                HasHigherPriorityOwner(sample, lhmSamples, adlxSamples))
             {
                 continue;
             }
 
+            retainedLhm.Add(sample);
             candidates.Add(FillFromMatching(sample, lhmSamples, wddmSamples));
         }
 
         foreach (GpuProviderSample sample in wddmSamples)
         {
-            bool ownedByVendorOrLhm = sample.Vendor switch
-            {
-                GpuVendor.Nvidia => nvidiaSmiOwnsNvidia || lhmHasNvidia,
-                GpuVendor.Amd => amdAdlxOwnsAmd || lhmHasAmd,
-                GpuVendor.Intel => lhmHasIntel,
-                _ => false,
-            };
-            if (!ownedByVendorOrLhm)
+            if (!HasHigherPriorityOwner(sample, wddmSamples, nvidiaSamples) &&
+                !HasHigherPriorityOwner(sample, wddmSamples, adlxSamples) &&
+                !HasHigherPriorityOwner(sample, wddmSamples, retainedLhm))
             {
                 candidates.Add(sample);
             }
@@ -356,36 +347,99 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
         IReadOnlyList<GpuProviderSample> primaryGroup,
         IReadOnlyList<GpuProviderSample> secondaries)
     {
-        if (secondaries.Count == 0)
-        {
-            return primary;
-        }
+        GpuProviderSample? match = FindMatchingAdapter(primary, primaryGroup, secondaries);
+        return match is null ? primary : FillMissing(primary, match);
+    }
 
-        GpuProviderSample? exactMatch = secondaries
-            .Where(candidate => candidate.Vendor == primary.Vendor)
-            .Where(candidate => HasExactComparableIdentity(primary, candidate))
-            .OrderBy(candidate => candidate.StableId, StringComparer.Ordinal)
-            .FirstOrDefault();
-
-        if (exactMatch is null && !string.IsNullOrWhiteSpace(primary.HardwareId))
+    private static GpuProviderSample? FindMatchingAdapter(
+        GpuProviderSample sample,
+        IReadOnlyList<GpuProviderSample> ownSource,
+        IReadOnlyList<GpuProviderSample> otherSource)
+    {
+        GpuProviderSample? exactMatch = null;
+        foreach (GpuProviderSample other in otherSource)
         {
-            int primaryHwCount = primaryGroup.Count(
-                item => item.Vendor == primary.Vendor && EqualPresent(item.HardwareId, primary.HardwareId));
-            if (primaryHwCount == 1)
+            if (!HasExactComparableIdentity(sample, other))
             {
-                GpuProviderSample[] hwMatches = secondaries
-                    .Where(candidate =>
-                        candidate.Vendor == primary.Vendor &&
-                        EqualPresent(candidate.HardwareId, primary.HardwareId))
-                    .ToArray();
-                if (hwMatches.Length == 1)
-                {
-                    exactMatch = hwMatches[0];
-                }
+                continue;
             }
+
+            if (exactMatch is not null)
+            {
+                return null;
+            }
+
+            exactMatch = other;
         }
 
-        return exactMatch is null ? primary : FillMissing(primary, exactMatch);
+        if (exactMatch is not null)
+        {
+            return ownSource.Count(other => HasExactComparableIdentity(other, exactMatch)) == 1
+                ? exactMatch
+                : null;
+        }
+
+        // A PCI hardware ID is a model, not an instance. Use it only when the
+        // model is unique on both sides and no stronger identity disagrees.
+        if (ownSource.Count(other => HasSameHardwareId(sample, other)) != 1)
+        {
+            return null;
+        }
+
+        GpuProviderSample? hardwareMatch = null;
+        foreach (GpuProviderSample other in otherSource)
+        {
+            if (!HasSameHardwareId(sample, other))
+            {
+                continue;
+            }
+
+            if (hardwareMatch is not null || HasConflictingIdentity(sample, other))
+            {
+                return null;
+            }
+
+            hardwareMatch = other;
+        }
+
+        return hardwareMatch;
+    }
+
+    private static bool HasHigherPriorityOwner(
+        GpuProviderSample sample,
+        IReadOnlyList<GpuProviderSample> ownSource,
+        IReadOnlyList<GpuProviderSample> higherSource)
+    {
+        if (FindMatchingAdapter(sample, ownSource, higherSource) is not null)
+        {
+            return true;
+        }
+
+        // Keep the existing priority for samples that cannot be distinguished
+        // (e.g. nvidia-smi has a bus address but WDDM only reports a model).
+        // Never let it mask a provably different adapter of the same vendor.
+        foreach (GpuProviderSample higher in higherSource)
+        {
+            if (sample.Vendor != higher.Vendor || sample.Vendor == GpuVendor.Unknown ||
+                HasConflictingIdentity(sample, higher) || HasDifferentPciHardwareId(sample, higher))
+            {
+                continue;
+            }
+
+            // A single model-level record cannot own multiple distinct LUIDs.
+            // Keep measured adapters separate rather than borrowing sensors.
+            if (sample.Source == GpuTelemetrySource.WindowsWddm &&
+                Finite(sample.UsagePercent) is not null &&
+                (Finite(higher.UsagePercent) is null ||
+                 ownSource.Count(other => HasSameHardwareId(sample, other)) > 1))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     private GpuProviderSample? Select(IReadOnlyList<GpuProviderSample> candidates)
@@ -458,27 +512,48 @@ internal sealed class GpuTelemetryCoordinator : IAsyncDisposable
         GpuProviderSample first,
         GpuProviderSample second)
     {
-        return EqualPresent(first.Uuid, second.Uuid) ||
-               EqualPresent(first.PciBusId, second.PciBusId) ||
-               EqualPresent(first.PnpDeviceId, second.PnpDeviceId);
+        return first.Vendor == second.Vendor && !HasConflictingIdentity(first, second) &&
+               (EqualPresent(first.Uuid, second.Uuid) ||
+                EqualPresent(first.PciBusId, second.PciBusId) ||
+                EqualPresent(ComparablePnpId(first), ComparablePnpId(second)));
     }
+
+    private static bool HasConflictingIdentity(GpuProviderSample first, GpuProviderSample second) =>
+        DifferentPresent(first.Uuid, second.Uuid) ||
+        DifferentPresent(first.PciBusId, second.PciBusId) ||
+        DifferentPresent(ComparablePnpId(first), ComparablePnpId(second));
+
+    private static string? ComparablePnpId(GpuProviderSample sample) =>
+        GpuPnpIdentity.GetInstanceId(sample.PnpDeviceId);
+
+    private static bool HasSameHardwareId(GpuProviderSample first, GpuProviderSample second) =>
+        first.Vendor == second.Vendor && EqualPresent(first.HardwareId, second.HardwareId);
+
+    private static bool HasDifferentPciHardwareId(GpuProviderSample first, GpuProviderSample second) =>
+        first.HardwareId?.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase) == true &&
+        second.HardwareId?.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase) == true &&
+        DifferentPresent(first.HardwareId, second.HardwareId);
 
     private static bool EqualPresent(string? first, string? second) =>
         !string.IsNullOrWhiteSpace(first) &&
         !string.IsNullOrWhiteSpace(second) &&
         string.Equals(first.Trim(), second.Trim(), StringComparison.OrdinalIgnoreCase);
 
+    private static bool DifferentPresent(string? first, string? second) =>
+        !string.IsNullOrWhiteSpace(first) && !string.IsNullOrWhiteSpace(second) &&
+        !EqualPresent(first, second);
+
     private static GpuProviderSample FillMissing(
         GpuProviderSample primary,
         GpuProviderSample secondary) => primary with
     {
-        UsagePercent = primary.UsagePercent ?? secondary.UsagePercent,
-        TemperatureCelsius = primary.TemperatureCelsius ?? secondary.TemperatureCelsius,
-        DedicatedMemoryUsedBytes = primary.DedicatedMemoryUsedBytes ?? secondary.DedicatedMemoryUsedBytes,
-        DedicatedMemoryTotalBytes = primary.DedicatedMemoryTotalBytes ?? secondary.DedicatedMemoryTotalBytes,
-        CoreClockMhz = primary.CoreClockMhz ?? secondary.CoreClockMhz,
-        MemoryClockMhz = primary.MemoryClockMhz ?? secondary.MemoryClockMhz,
-        PowerWatts = primary.PowerWatts ?? secondary.PowerWatts,
+        UsagePercent = Finite(primary.UsagePercent) ?? secondary.UsagePercent,
+        TemperatureCelsius = Finite(primary.TemperatureCelsius) ?? secondary.TemperatureCelsius,
+        DedicatedMemoryUsedBytes = NonNegative(primary.DedicatedMemoryUsedBytes) ?? secondary.DedicatedMemoryUsedBytes,
+        DedicatedMemoryTotalBytes = NonNegative(primary.DedicatedMemoryTotalBytes) ?? secondary.DedicatedMemoryTotalBytes,
+        CoreClockMhz = Finite(primary.CoreClockMhz) ?? secondary.CoreClockMhz,
+        MemoryClockMhz = Finite(primary.MemoryClockMhz) ?? secondary.MemoryClockMhz,
+        PowerWatts = Finite(primary.PowerWatts) ?? secondary.PowerWatts,
     };
 
     private static double? Finite(double? value) =>

@@ -80,7 +80,7 @@ public sealed class FrameRateBugfixTests
     public void FrameRateAggregator_Add_RejectsNonFiniteAndNegativeFrames()
     {
         var aggregator = new FrameRateAggregator();
-        DateTimeOffset now = DateTimeOffset.UtcNow;
+        TimeSpan now = TimeSpan.Zero;
 
         Assert.False(aggregator.Add(new PresentMonFrame(100, 1, double.NaN, 16.0, "game.exe"), now));
         Assert.False(aggregator.Add(new PresentMonFrame(100, 1, double.PositiveInfinity, 16.0, "game.exe"), now));
@@ -109,6 +109,22 @@ public sealed class FrameRateBugfixTests
         inner.Emit(new FrameRateSnapshot(60, FrameRateStatus.Stale, 123, DateTimeOffset.UtcNow));
         Assert.Equal(GameOverlayFrameStatus.NoFrames, adapter.Latest.Status);
         Assert.Null(adapter.Latest.FramesPerSecond);
+    }
+
+    [Fact]
+    public async Task GameOverlayFrameProviderAdapter_RejectsCallbacksForSupersededSnapshots()
+    {
+        var inner = new StubFrameRateProvider(FrameRateSnapshot.Disabled);
+        await using var adapter = new GameOverlayFrameProviderAdapter(inner);
+        FrameRateSnapshot oldSample = new(
+            60, FrameRateStatus.Active, 123, DateTimeOffset.UnixEpoch, Source: FrameRateSource.PresentMon);
+
+        inner.Emit(oldSample);
+        inner.Emit(oldSample with { PresentFps = 144, Source = FrameRateSource.RtssSharedMemory });
+        inner.ReplayDelayedCallback(oldSample);
+
+        Assert.Equal(144d, adapter.Latest.FramesPerSecond);
+        Assert.Equal(FrameRateSource.RtssSharedMemory, adapter.Latest.Source);
     }
 
     [Fact]
@@ -309,6 +325,11 @@ public sealed class FrameRateBugfixTests
         public void Emit(FrameRateSnapshot snapshot)
         {
             _latest = snapshot;
+            ReplayDelayedCallback(snapshot);
+        }
+
+        public void ReplayDelayedCallback(FrameRateSnapshot snapshot)
+        {
             SnapshotUpdated?.Invoke(this, snapshot);
         }
     }

@@ -145,7 +145,8 @@
   <data name="HudLegacyRtssUnavailable" xml:space="preserve"><value>未找到可配置的 RTSS，或配置目录不可写。</value></data>
   <data name="HudLegacyEnabledManaged" xml:space="preserve"><value>已由 SysMonitor 为此程序启用，可随时恢复原配置。</value></data>
   <data name="HudLegacyEnabledExternal" xml:space="preserve"><value>RTSS 已在外部配置中启用；SysMonitor 不会覆盖或关闭它。</value></data>
-  <data name="HudLegacyDisabled" xml:space="preserve"><value>安全模式：SysMonitor 不会要求 RTSS 挂钩此程序。</value></data>
+  <data name="HudLegacySafeMode" xml:space="preserve"><value>安全保护已开启，无法启用旧游戏兼容模式。</value></data>
+  <data name="HudLegacyDisabled" xml:space="preserve"><value>此程序尚未启用旧游戏兼容模式。</value></data>
   <data name="HudLegacyConflict" xml:space="preserve"><value>配置在外部发生变化。为保护原设置，SysMonitor 已停止写入。</value></data>
   <data name="HudLegacySameNameConflict" xml:space="preserve"><value>另一个路径下的同名程序已使用这个 RTSS 配置，无法安全启用。</value></data>
   <data name="HudLegacyConfirmTitle" xml:space="preserve"><value>启用旧游戏兼容模式？</value></data>

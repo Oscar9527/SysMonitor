@@ -187,15 +187,47 @@ public sealed class RtssLegacyCompatibilityServiceTests : IDisposable
     }
 
     [Fact]
-    public void TryAutoEnableForExecutableSuccessfullyAppliesProfile()
+    public void DamagedBackupCannotOverwriteCurrentProfileOnRestore()
     {
-        Assert.True(_service.TryAutoEnableForExecutable(_exe, out string? diagnostic));
-        Assert.Equal("Compatibility enabled.", diagnostic);
         var profile = Path.Combine(_profiles, "Game.exe.cfg");
-        Assert.True(File.Exists(profile));
+        File.WriteAllText(profile, "[Hooking]\r\nEnableHooking=0\r\n");
+        Assert.True(_service.Enable(_exe).Success);
+        byte[] before = File.ReadAllBytes(profile);
+        string path = Assert.Single(Directory.EnumerateFiles(_backup, "*.json"));
+        var manifest = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        manifest["originalBytes"] = Convert.ToBase64String("damaged"u8);
+        File.WriteAllText(path, manifest.ToJsonString());
+
+        Assert.Equal(RtssCompatibilityCode.CorruptManifest, _service.Disable(_exe).Code);
+        Assert.Equal(before, File.ReadAllBytes(profile));
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    public void LockedProfileDoesNotPreventOpeningHudSettings()
+    {
+        Assert.True(_service.Enable(_exe).Success);
+        using var locked = File.Open(Path.Combine(_profiles, "Game.exe.cfg"),
+            FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var target = Assert.Single(_service.EnumerateManagedTargets());
+        Assert.Equal(RtssCompatibilityCode.IoError, target.Code);
+        Assert.False(target.CanEnable);
+        Assert.False(target.CanDisable);
+    }
+
+    [Fact]
+    public void InspectingAvailableTargetDoesNotChangeProfileUntilExplicitApply()
+    {
+        var profile = Path.Combine(_profiles, "Game.exe.cfg");
+        Assert.True(_service.Query(_exe).CanEnable);
+        Assert.Empty(_service.EnumerateManagedTargets());
+        Assert.False(File.Exists(profile));
+        Assert.Empty(Directory.EnumerateFiles(_backup));
+
+        Assert.True(_service.SetEnabled(_exe, true).Success);
         Assert.Equal("[Hooking]\r\nEnableHooking=1\r\nHookDirectDraw=1\r\nHookD3D8=1\r\n", File.ReadAllText(profile));
-        // Calling it again when already enabled returns true cleanly
-        Assert.True(_service.TryAutoEnableForExecutable(_exe, out diagnostic));
+        Assert.True(_service.SetEnabled(_exe, false).Success);
+        Assert.False(File.Exists(profile));
     }
 
     public void Dispose()

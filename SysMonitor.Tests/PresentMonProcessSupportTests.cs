@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Security.Cryptography;
 using SysMonitor.Models;
 using SysMonitor.Services;
@@ -7,6 +8,22 @@ namespace SysMonitor.Tests;
 
 public sealed class PresentMonProcessSupportTests
 {
+    [Theory]
+    [InlineData(true, 0, "collector stopped", true)]
+    [InlineData(true, 1, "collector stopped", false)]
+    [InlineData(false, 0, "collector stopped", false)]
+    [InlineData(true, 0, "ACCESS DENIED", false)]
+    [InlineData(true, 0, "TRACE SESSION already exists", false)]
+    public void OnlyRecoverAnEstablishedCollectorForTheSameLiveTarget(
+        bool sawFrame, int laterStart, string diagnostic, bool expected)
+    {
+        DateTime start = DateTime.UnixEpoch;
+        Assert.Equal(expected, PresentMonHelperHost.CanRecoverCollector(
+            sawFrame, start, start.AddSeconds(laterStart), 1, diagnostic));
+        Assert.False(PresentMonHelperHost.CanRecoverCollector(sawFrame, start, null, 1, diagnostic));
+        Assert.False(PresentMonHelperHost.CanRecoverCollector(sawFrame, null, null, 1, diagnostic));
+    }
+
     [Fact]
     public void CollectorArgumentsAreExactAndUnquotedArgumentListEntries()
     {
@@ -107,6 +124,30 @@ public sealed class PresentMonProcessSupportTests
             CancellationToken.None);
 
         Assert.Equal(PresentMonProcessSupport.MaximumDiagnosticCharacters, result.Length);
+    }
+
+    [Fact]
+    public async Task HelperDiagnosticRemainsAClassifiableLineAtThePipeLimit()
+    {
+        string diagnostic = "ACCESS DENIED\r\n" + new string('x', 64 * 1024);
+        string wireLine = PresentMonHelperHost.FormatCollectorError(6, diagnostic);
+        var reader = new PresentMonBoundedLineReader(new StringReader(wireLine + "\r\n"));
+
+        Assert.InRange(wireLine.Length, 1, PresentMonCsvParser.MaximumLineLength);
+        Assert.Equal(wireLine, await reader.ReadLineAsync(CancellationToken.None));
+        Assert.Null(await reader.ReadLineAsync(CancellationToken.None));
+        Assert.True(PresentMonFrameRateProvider.TryClassifyHelperError(
+            wireLine, out FrameRateStatus status, out _));
+        Assert.Equal(FrameRateStatus.PermissionDenied, status);
+    }
+
+    [Fact]
+    public void OversizedCsvSignalIsClassifiedAsIncompatibleOutput()
+    {
+        Assert.True(PresentMonFrameRateProvider.TryClassifyHelperError(
+            PresentMonHelperHost.InvalidCsvError, out FrameRateStatus status, out string detail));
+        Assert.Equal(FrameRateStatus.IncompatibleOutput, status);
+        Assert.Contains("overlong CSV row", detail);
     }
 
     [Fact]

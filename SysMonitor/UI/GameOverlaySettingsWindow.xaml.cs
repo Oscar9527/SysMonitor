@@ -49,7 +49,8 @@ public sealed record GameOverlayPreviewRequest(
     OverlaySettingsCoordinateContext? Monitor,
     bool ExactEnabled,
     int X,
-    int Y);
+    int Y,
+    double? HorizontalPositionPercent = null);
 
 public sealed record GameOverlayConfigurationRequest(
     GameOverlayMetricVisibility Metrics,
@@ -81,6 +82,7 @@ public partial class GameOverlaySettingsWindow : Window
     private bool _closed;
     private bool _loadingLegacy;
     private bool _loadedLegacyEnabled;
+    private bool _gameSafeMode = true;
     private bool _loadingCoordinates;
     private bool _coordinateDirty;
     private bool _suppressPreview;
@@ -187,7 +189,8 @@ public partial class GameOverlaySettingsWindow : Window
         string? preferredLegacyPath,
         string layoutMode = "vertical",
         OverlaySettingsCoordinateContext? coordinateContext = null,
-        double horizontalPositionPercent = 50d)
+        double horizontalPositionPercent = 50d,
+        bool gameSafeMode = true)
     {
         if (!_previewSessionActive || _sessionFinalized)
         {
@@ -197,6 +200,7 @@ public partial class GameOverlaySettingsWindow : Window
         _suppressPreview = true;
         try
         {
+            _gameSafeMode = gameSafeMode;
             FpsCheckBox.IsChecked = visibility.FrameRate;
             CpuCheckBox.IsChecked = visibility.Cpu;
             CpuTempCheckBox.IsChecked = visibility.CpuTemperature;
@@ -388,6 +392,10 @@ public partial class GameOverlaySettingsWindow : Window
         }
     }
 
+    internal static bool CanChangeLegacyProfile(LegacyFpsTargetView? target, bool gameSafeMode) =>
+        target is { Enabled: true, Managed: true, CanDisable: true } ||
+        (!gameSafeMode && target is { Enabled: false, CanEnable: true, Code: RtssCompatibilityCode.Success });
+
     private void RefreshLegacySelection()
     {
         LegacyFpsTargetView? target = LegacyTargetBox.SelectedItem as LegacyFpsTargetView;
@@ -396,8 +404,7 @@ public partial class GameOverlaySettingsWindow : Window
         {
             _loadedLegacyEnabled = target?.Enabled == true;
             LegacyCompatibilityBox.IsChecked = _loadedLegacyEnabled;
-            LegacyCompatibilityBox.IsEnabled = target is not null &&
-                (_loadedLegacyEnabled ? target.CanDisable : target.CanEnable);
+            LegacyCompatibilityBox.IsEnabled = CanChangeLegacyProfile(target, _gameSafeMode);
         }
         finally
         {
@@ -410,10 +417,10 @@ public partial class GameOverlaySettingsWindow : Window
             {
                 RtssCompatibilityCode.SameBasenameConflict => L("HudLegacySameNameConflict"),
                 RtssCompatibilityCode.Conflict or RtssCompatibilityCode.CorruptManifest or RtssCompatibilityCode.InvalidManifest => L("HudLegacyConflict"),
-                RtssCompatibilityCode.ProfilesUnavailable => L("HudLegacyRtssUnavailable"),
+                RtssCompatibilityCode.ProfilesUnavailable or RtssCompatibilityCode.IoError => L("HudLegacyRtssUnavailable"),
                 _ when target.Enabled && target.Managed => L("HudLegacyEnabledManaged"),
                 _ when target.Enabled => L("HudLegacyEnabledExternal"),
-                _ => L("HudLegacyDisabled")
+                _ => L(_gameSafeMode ? "HudLegacySafeMode" : "HudLegacyDisabled")
             };
     }
 
@@ -839,7 +846,9 @@ public partial class GameOverlaySettingsWindow : Window
             y = context.CurrentY;
         }
 
-        request = new GameOverlayPreviewRequest(GetLayoutMode(), context, ExactPositionBox.IsChecked == true, x, y);
+        bool exact = ExactPositionBox.IsChecked == true;
+        request = new GameOverlayPreviewRequest(GetLayoutMode(), context, exact, x, y,
+            exact ? null : _selectedPositionPercent);
         return true;
     }
 

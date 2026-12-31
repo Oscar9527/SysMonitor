@@ -145,7 +145,8 @@
   <data name="HudLegacyRtssUnavailable" xml:space="preserve"><value>A configurable RTSS installation was not found, or its profile directory is not writable.</value></data>
   <data name="HudLegacyEnabledManaged" xml:space="preserve"><value>Enabled by SysMonitor for this program; the original profile can be restored.</value></data>
   <data name="HudLegacyEnabledExternal" xml:space="preserve"><value>RTSS is already enabled by an external profile. SysMonitor will not overwrite or disable it.</value></data>
-  <data name="HudLegacyDisabled" xml:space="preserve"><value>Safe mode: SysMonitor does not ask RTSS to hook this program.</value></data>
+  <data name="HudLegacySafeMode" xml:space="preserve"><value>Game-safe mode prevents enabling legacy compatibility.</value></data>
+  <data name="HudLegacyDisabled" xml:space="preserve"><value>Legacy compatibility is off for this program.</value></data>
   <data name="HudLegacyConflict" xml:space="preserve"><value>The profile changed externally. SysMonitor stopped writing to protect the existing settings.</value></data>
   <data name="HudLegacySameNameConflict" xml:space="preserve"><value>A same-named executable from another path already owns this RTSS profile.</value></data>
   <data name="HudLegacyConfirmTitle" xml:space="preserve"><value>Enable legacy game compatibility?</value></data>

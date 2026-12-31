@@ -5,6 +5,54 @@ namespace SysMonitor.Tests;
 public sealed class MonitorServiceTests
 {
     [Fact]
+    public void NetworkCounter_FailedPollOrResetDoesNotCauseMultiIntervalSpike()
+    {
+        var baseline = new MonitorService.NetworkByteBaseline();
+        Assert.Equal((0UL, 0UL), baseline.Observe(100, 50));
+        Assert.Equal((60UL, 10UL), baseline.Observe(160, 60));
+        baseline = default;
+        Assert.False(baseline.Valid);
+        Assert.Equal((0UL, 0UL), baseline.Observe(90000, 5000));
+        Assert.Equal((20UL, 5UL), baseline.Observe(90020, 5005));
+        Assert.Equal((0UL, 4UL), baseline.Observe(4, 5009));
+    }
+
+    [Fact]
+    public async Task PendingSensor_DoesNotForce150msSampling_AndIntervalChangesRecomputeDeadline()
+    {
+        using var release = new ManualResetEventSlim();
+        using var reader = new CpuTemperatureReader(
+            _ => new LibreHardwareMonitor.Hardware.Computer(),
+            _ => release.Wait(TimeSpan.FromSeconds(10)), allowElevatedHelper: false);
+        var coordinator = new GpuTelemetryCoordinator(new RecordingGpuProvider(), new RecordingGpuProvider());
+        await using var service = new MonitorService(
+            MonitorOptions.GameSafe with { SamplingInterval = TimeSpan.FromSeconds(5) }, coordinator, reader);
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.SnapshotUpdated += (_, snapshot) =>
+        {
+            if (snapshot.Sequence == 1) first.TrySetResult();
+            if (snapshot.Sequence == 2) second.TrySetResult();
+        };
+
+        try
+        {
+            await service.StartAsync();
+            await first.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(450);
+            Assert.False(second.Task.IsCompleted);
+            service.SetSamplingInterval(TimeSpan.FromMilliseconds(500));
+            await second.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        finally
+        {
+            await service.StopAsync();
+            release.Set();
+            Assert.True(SpinWait.SpinUntil(() => !reader.OpenInProgress, TimeSpan.FromSeconds(2)));
+        }
+    }
+
+    [Fact]
     public async Task StartAsync_WhenGpuStartupFails_CleansUpAndAllowsRetry()
     {
         var nvidia = new RecordingGpuProvider();

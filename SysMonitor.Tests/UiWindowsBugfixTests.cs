@@ -12,6 +12,17 @@ namespace SysMonitor.Tests;
 public sealed class UiWindowsBugfixTests
 {
     [Fact]
+    public void DetailResize_OnlyPersistsCompletedValidChanges()
+    {
+        var original = new System.Windows.Size(480, 500);
+        Assert.Null(DetailWindow.GetUserResize(original, original));
+        Assert.Null(DetailWindow.GetUserResize(original, new(0, 0)));
+        Assert.Null(DetailWindow.GetUserResize(original, new(double.PositiveInfinity, 400)));
+        Assert.Equal(new System.Windows.Size(501, 570),
+            DetailWindow.GetUserResize(original, new(500.5, 570.2)));
+    }
+
+    [Fact]
     public void LocalizationResources_ContainHudSettingsSaveFailedKeys()
     {
         var manager = new ResourceManager(
@@ -81,6 +92,69 @@ public sealed class UiWindowsBugfixTests
             CultureInfo.CurrentCulture = originalCulture;
             localization.ApplyCulture("system");
         }
+    }
+
+    [Theory]
+    [InlineData("horizontal")]
+    [InlineData("vertical")]
+    public void HudLayout_RespectsOrderAndHiddenTemperaturesEvenWhenGpuUsageIsMissing(string mode)
+    {
+        RunSta(() =>
+        {
+            var window = new GameOverlayWindow();
+            try
+            {
+                var metrics = new GameOverlayMetricVisibilitySettings
+                {
+                    CpuTemperature = false, GpuTemperature = false, Network = true,
+                    GpuMemoryClock = true, CpuItemOrder = ["freq", "usage"],
+                    GpuItemOrder = [" memUSED ", "memClock", "memused", "usage"],
+                    NetworkItemOrder = ["upload", "download"]
+                }.ToEffective();
+                Assert.Equal(new[] { "memUsed", "memClock", "usage", "temp", "power", "clock" }, metrics.GpuItemOrder);
+                window.SetLayoutMode(mode);
+                window.SetLayout("detailed", metrics);
+                var frame = new GameOverlayFrameSnapshot(null, GameOverlayFrameStatus.Unavailable, DateTimeOffset.UtcNow);
+                var snapshot = MonitorSnapshot.Empty with
+                {
+                    CpuUsagePercent = 34, CpuTemperatureCelsius = 81, CpuFrequencyMhz = 4700,
+                    Gpu = new GpuSnapshot(0, "Test", 44, 73, 1048576, null, DateTimeOffset.UtcNow)
+                        { MemoryClockMhz = 2100 },
+                    UploadBytesPerSecond = 1024, DownloadBytesPerSecond = 2048
+                };
+                window.UpdateMetrics(snapshot, frame);
+                string Read(string name) => Assert.IsType<TextBlock>(window.FindName(name)).Text;
+                Assert.Equal("4700 MHz  34%", Read("CpuValue"));
+                Assert.Equal("1 MB  2100 MHz  44%", Read("GpuValue"));
+                Assert.Equal("↑ 1K  ↓ 2K", Read("NetworkValue"));
+                window.SetLayout("rivatuner", metrics);
+                window.UpdateMetrics(snapshot with { Gpu = snapshot.Gpu with { UsagePercent = null } }, frame);
+                Assert.Equal("--", Read("GpuValue"));
+                Assert.Equal("34%", Read("CpuValue"));
+            }
+            finally { window.Close(); }
+        });
+    }
+
+    [Fact]
+    public void HudPreview_CancelAlsoRestoresPercentageAndLayout()
+    {
+        RunSta(() =>
+        {
+            var window = new GameOverlayWindow();
+            try
+            {
+                window.SetHorizontalPositionPercent(75);
+                GameOverlayPreviewState before = window.CapturePreviewState();
+                window.SetHorizontalPositionPercent(0);
+                window.SetLayoutMode("horizontal");
+                window.RestorePreviewState(before);
+                GameOverlayPreviewState after = window.CapturePreviewState();
+                Assert.Equal(75d, after.HorizontalPositionPercent);
+                Assert.Equal("vertical", after.LayoutMode);
+            }
+            finally { window.Close(); }
+        });
     }
 
     [Fact]

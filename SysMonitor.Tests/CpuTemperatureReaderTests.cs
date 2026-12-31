@@ -12,6 +12,10 @@ public sealed class CpuTemperatureReaderTests
     [InlineData(HardwareType.SuperIO, "PCH")]
     [InlineData(HardwareType.SuperIO, "VRM")]
     [InlineData(HardwareType.SuperIO, "Ambient Max")]
+    [InlineData(HardwareType.SuperIO, "CPU VRM")]
+    [InlineData(HardwareType.Motherboard, "GPU Core")]
+    [InlineData(HardwareType.Motherboard, "GPU Die")]
+    [InlineData(HardwareType.Cpu, "Core #1 Distance to TjMax")]
     public void NonCpuMotherboardTemperaturesRemainUnknown(HardwareType hardwareType, string name)
     {
         Assert.Null(CpuTemperatureReader.GetTemperatureSensorPriority(hardwareType, name));
@@ -28,6 +32,19 @@ public sealed class CpuTemperatureReaderTests
         int fallback = CpuTemperatureReader.GetTemperatureSensorPriority(HardwareType.SuperIO, name)!.Value;
         Assert.True(fallback > primary);
     }
+
+    [Theory]
+    [InlineData("CPU Package", 0)]
+    [InlineData("CPU PPT", 1)]
+    [InlineData("CPU Cores", 2)]
+    [InlineData("CPU Graphics", null)]
+    [InlineData("DRAM", null)]
+    [InlineData("GPU Total", null)]
+    [InlineData("CPU Package Power Limit", null)]
+    [InlineData("CPU Uncore", null)]
+    [InlineData("Unknown", null)]
+    public void OnlyCpuPowerReadingsAreCandidates(string name, int? priority) =>
+        Assert.Equal(priority, CpuTemperatureReader.GetCpuPowerPriority(name));
 
     [Fact]
     public void Start_WhenHardwareOpenBlocks_ReturnsImmediatelyAndDoesNotBlockRead()
@@ -90,8 +107,10 @@ public sealed class CpuTemperatureReaderTests
         Assert.False(reader.HasOpenComputer);
     }
 
-    [Fact]
-    public void StopThenStart_DoesNotOverlapHardwareSessionsOrAcceptStaleResult()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RestartOrRetry_DoesNotOverlapHardwareSessionsOrAcceptStaleResult(bool retry)
     {
         using var firstOpenEntered = new ManualResetEventSlim();
         using var releaseFirstOpen = new ManualResetEventSlim();
@@ -121,8 +140,16 @@ public sealed class CpuTemperatureReaderTests
 
         reader.Start();
         Assert.True(firstOpenEntered.Wait(TimeSpan.FromSeconds(2)));
-        reader.Stop();
-        reader.Start();
+        if (retry)
+        {
+            reader.RetryNow();
+            reader.RetryNow();
+        }
+        else
+        {
+            reader.Stop();
+            reader.Start();
+        }
 
         Thread.Sleep(100);
         Assert.Equal(1, Volatile.Read(ref openCount));
@@ -139,24 +166,27 @@ public sealed class CpuTemperatureReaderTests
     {
         bool pawnIoInstalled = false;
         int openCount = 0;
-        var availabilityEvents = new List<CpuTemperatureAvailability>();
+        using var missing = new ManualResetEventSlim();
         using var reader = new CpuTemperatureReader(
             _ => new Computer(),
             _ =>
             {
                 Interlocked.Increment(ref openCount);
-                throw new UnauthorizedAccessException("Driver missing");
+                if (!pawnIoInstalled) throw new UnauthorizedAccessException("Driver missing");
             },
-            allowElevatedHelper: true,
+            allowElevatedHelper: false,
             isPawnIoInstalled: () => pawnIoInstalled);
-        reader.AvailabilityChanged += (_, availability) => availabilityEvents.Add(availability);
+        reader.AvailabilityChanged += (_, availability) =>
+        {
+            if (availability == CpuTemperatureAvailability.PawnIoMissing) missing.Set();
+        };
 
         reader.Start();
         Assert.True(SpinWait.SpinUntil(
             () => reader.Availability == CpuTemperatureAvailability.PawnIoMissing && !reader.OpenInProgress,
             TimeSpan.FromSeconds(2)));
         Assert.False(reader.HelperLaunchInProgress);
-        Assert.Contains(CpuTemperatureAvailability.PawnIoMissing, availabilityEvents);
+        Assert.True(missing.Wait(TimeSpan.FromSeconds(2)));
 
         int countBeforeRetry = Volatile.Read(ref openCount);
         pawnIoInstalled = true;
@@ -164,6 +194,8 @@ public sealed class CpuTemperatureReaderTests
         Assert.True(SpinWait.SpinUntil(
             () => Volatile.Read(ref openCount) > countBeforeRetry && !reader.OpenInProgress,
             TimeSpan.FromSeconds(2)));
+        Assert.True(reader.HasOpenComputer);
+        Assert.False(reader.MotherboardFallbackAttempted);
     }
 
     private static class InterlockedExtensions

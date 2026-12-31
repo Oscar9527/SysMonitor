@@ -36,7 +36,7 @@ public partial class DetailWindow : Window
     private Brush _unpinnedForegroundBrush = Brushes.DimGray;
 
     private MonitorSnapshot _latestSnapshot = MonitorSnapshot.Empty;
-    private readonly SettingsService _settingsService = new();
+    private ImmutableArray<DriveSnapshot> _renderedDrives;
     private readonly Dictionary<string, DriveRowElements> _driveRows =
         new(StringComparer.OrdinalIgnoreCase);
     private ImmutableArray<string> _driveOrder = ImmutableArray<string>.Empty;
@@ -45,10 +45,11 @@ public partial class DetailWindow : Window
     private bool _isPinned;
     private bool _pawnIoMissing;
 
-    public DetailWindow()
+    public DetailWindow() : this(new AppSettings()) { }
+
+    internal DetailWindow(AppSettings settings)
     {
         InitializeComponent();
-        AppSettings settings = _settingsService.Snapshot.Settings;
         if (settings.PanelWidth is double w && double.IsFinite(w) && w >= 360 &&
             settings.PanelHeight is double h && double.IsFinite(h) && h >= 360)
         {
@@ -65,7 +66,6 @@ public partial class DetailWindow : Window
         RefreshThemeBrushes();
         Closing += DetailWindow_Closing;
         Closed += DetailWindow_Closed;
-        SizeChanged += DetailWindow_SizeChanged;
         LocalizationService.Current.CultureChanged += OnCultureChanged;
         RefreshLocalizedText();
         UpdateSnapshot(MonitorSnapshot.Empty);
@@ -78,6 +78,7 @@ public partial class DetailWindow : Window
 
     public event EventHandler? PinChanged;
     public event EventHandler? HideRequested;
+    internal event EventHandler<System.Windows.Size>? ResizeCompleted;
     public event EventHandler? PawnIoSetupRequested;
 
     internal static DetailWindowShowPolicy SelectShowPolicy(bool fromBand) =>
@@ -146,6 +147,7 @@ public partial class DetailWindow : Window
 
         RefreshThemeBrushes();
         SetPinned(_isPinned);
+        _renderedDrives = default;
         UpdateSnapshot(_latestSnapshot);
         CpuHistoryChart.InvalidateVisual();
         GpuHistoryChart.InvalidateVisual();
@@ -310,6 +312,7 @@ public partial class DetailWindow : Window
             StorageCard,
             localization.GetString("DetailStorage"));
         UpdatePinTooltip();
+        _renderedDrives = default;
         UpdateDrives(_latestSnapshot.FixedDrives);
     }
 
@@ -318,6 +321,12 @@ public partial class DetailWindow : Window
         if (drives.IsDefault)
         {
             drives = ImmutableArray<DriveSnapshot>.Empty;
+        }
+
+        // The drive sampler reuses the same immutable snapshot between disk polls.
+        if (_renderedDrives == drives)
+        {
+            return;
         }
 
         ImmutableArray<string> nextOrder = drives.Select(drive => drive.Name).ToImmutableArray();
@@ -384,6 +393,8 @@ public partial class DetailWindow : Window
             System.Windows.Automation.AutomationProperties.SetName(row.Container, $"{title}, {details}");
             System.Windows.Automation.AutomationProperties.SetName(row.Progress, title);
         }
+
+        _renderedDrives = drives;
     }
 
     private DriveRowElements CreateDriveRow()
@@ -543,24 +554,30 @@ public partial class DetailWindow : Window
             {
                 e.Handled = true;
                 ReleaseCapture();
+                var initialSize = RenderSize;
+                // SC_SIZE runs the native sizing loop synchronously. Persist the final
+                // size once, never an automatic layout pass or every drag pixel.
                 SendMessage(handle, WM_SYSCOMMAND, (nint)(SC_SIZE + dir), 0);
+                if (!_closed && WindowState == WindowState.Normal &&
+                    GetUserResize(initialSize, RenderSize) is { } size)
+                {
+                    ResizeCompleted?.Invoke(this, size);
+                }
             }
         }
     }
 
-    private void DetailWindow_SizeChanged(object sender, SizeChangedEventArgs e)
+    internal static System.Windows.Size? GetUserResize(System.Windows.Size before, System.Windows.Size after)
     {
-        if (!IsLoaded) return;
-        if (e.NewSize.Width >= 360 && e.NewSize.Height >= 360)
+        if (before == after || !double.IsFinite(after.Width) || !double.IsFinite(after.Height) ||
+            after.Width < 360 || after.Height < 360)
         {
-            double w = Math.Round(e.NewSize.Width, MidpointRounding.AwayFromZero);
-            double h = Math.Round(e.NewSize.Height, MidpointRounding.AwayFromZero);
-            _settingsService.TryPatch(settings =>
-            {
-                settings.PanelWidth = w;
-                settings.PanelHeight = h;
-            });
+            return null;
         }
+
+        return new System.Windows.Size(
+            Math.Round(after.Width, MidpointRounding.AwayFromZero),
+            Math.Round(after.Height, MidpointRounding.AwayFromZero));
     }
 
     protected override void OnDeactivated(EventArgs e)

@@ -22,7 +22,8 @@ internal readonly record struct ScreenPixelBounds(int Left, int Top, int Right, 
 /// </summary>
 internal sealed record GameOverlayPreviewState(
     string LayoutMode,
-    IReadOnlyList<GameOverlayMonitorPositionSettings> MonitorPositions);
+    IReadOnlyList<GameOverlayMonitorPositionSettings> MonitorPositions,
+    double HorizontalPositionPercent = 50d);
 
 /// <summary>
 /// Read-only identity and physical bounds for a monitor used by the overlay.

@@ -182,15 +182,18 @@ public static class SubItemOrderHelper
 {
     public static IReadOnlyList<string> Normalize(IEnumerable<string>? values, IReadOnlyList<string> defaults)
     {
-        List<string> rawList = values?.Select(v => v?.Trim().ToLowerInvariant()).Where(v => !string.IsNullOrEmpty(v)).Select(v => v!).ToList() ?? [];
-        if (rawList.Count == 0) return defaults;
-        var result = new List<string>();
-        foreach (string id in rawList)
+        if (values is null || ReferenceEquals(values, defaults)) return defaults;
+        var result = new List<string>(defaults.Count);
+        foreach (string? raw in values)
         {
-            if (defaults.Contains(id, StringComparer.Ordinal) && !result.Contains(id, StringComparer.Ordinal))
+            string? id = raw?.Trim();
+            foreach (string canonical in defaults)
             {
-                result.Add(id);
+                if (!string.Equals(id, canonical, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!result.Contains(canonical)) result.Add(canonical);
+                break;
             }
+            if (result.Count == defaults.Count) break;
         }
         foreach (string id in defaults)
         {

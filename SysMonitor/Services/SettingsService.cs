@@ -629,10 +629,10 @@ public sealed class SettingsService
         return revision is >= 0 and < long.MaxValue ? revision + 1 : 1;
     }
 
-    private static AppSettings Clone(AppSettings source)
+    internal static AppSettings Clone(AppSettings source)
     {
-        string json = JsonSerializer.Serialize(source, JsonOptions);
-        return JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(source);
+        return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
     }
 
     internal static void Normalize(AppSettings settings)
@@ -815,9 +815,7 @@ public sealed class SettingsSnapshot
 
     internal SettingsSnapshot(AppSettings settings, long revision)
     {
-        _settings = JsonSerializer.Deserialize<AppSettings>(
-            JsonSerializer.Serialize(settings),
-            new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new AppSettings();
+        _settings = SettingsService.Clone(settings);
         Revision = revision;
     }
 
@@ -827,7 +825,5 @@ public sealed class SettingsSnapshot
 
     public AppSettings Value => Clone();
 
-    private AppSettings Clone() => JsonSerializer.Deserialize<AppSettings>(
-        JsonSerializer.Serialize(_settings),
-        new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new AppSettings();
+    private AppSettings Clone() => SettingsService.Clone(_settings);
 }

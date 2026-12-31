@@ -5,6 +5,7 @@ namespace SysMonitor.Services;
 internal sealed class CpuFrequencyReader : IDisposable
 {
     private const uint PdhFmtDouble = 0x00000200;
+    private const uint PdhFmtNoCap100 = 0x00008000; // Processor performance can exceed nominal clock.
     private readonly object _gate = new();
     private nint _pdhQuery;
     private nint _perfCounter;
@@ -172,7 +173,7 @@ internal sealed class CpuFrequencyReader : IDisposable
                 return null;
             }
 
-            if (PdhGetFormattedCounterValue(_perfCounter, PdhFmtDouble, out _, out PdhFmtCounterValue val) != 0 ||
+            if (PdhGetFormattedCounterValue(_perfCounter, PdhFmtDouble | PdhFmtNoCap100, out _, out PdhFmtCounterValue val) != 0 ||
                 val.CStatus is not (0 or 1))
             {
                 return null;

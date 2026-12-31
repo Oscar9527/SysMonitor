@@ -16,6 +16,8 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
     private const uint VendorIdIntel = 0x8086;
     private const uint VendorIdMicrosoft = 0x1414;
     private const uint PdhFmtDouble = 0x00000200;
+    private const uint PdhFmtNoScale = 0x00001000;
+    private const uint PdhFmtNoCap100 = 0x00008000;
     private const uint PdhMoreData = 0x800007D2;
     private const int PdhRefreshEveryCycles = 15;
     private static readonly Guid IidDxgiFactory1 = new("770aae78-f26f-4dba-a829-253c83d1b387");
@@ -91,7 +93,7 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
     };
 
     internal static string FormatLuidKey(int highPart, uint lowPart) =>
-        $"luid_0x{highPart:X8}_0x{lowPart:X8}".ToUpperInvariant();
+        $"LUID_0X{highPart:X8}_0X{lowPart:X8}";
 
     internal static string FormatHardwarePrefix(uint vendorId, uint deviceId, uint subSysId, uint revision) =>
         $"PCI\\VEN_{vendorId:X4}&DEV_{deviceId:X4}&SUBSYS_{subSysId:X8}&REV_{revision:X2}";
@@ -295,6 +297,7 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
 
     private async Task SampleLoopAsync(CancellationToken cancellationToken)
     {
+        using var adapterCache = new DxgiAdapterCache();
         PdhSession? activePdh = PdhSession.TryOpen();
         PdhSession? stagingPdh = null;
         int cycleCount = 0;
@@ -306,7 +309,7 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
                 long cycleStart = GpuMonotonicClock.GetTimestamp();
                 DateTimeOffset sampledAt = DateTimeOffset.UtcNow;
 
-                List<DxgiAdapterInfo> adapters = EnumerateHardwareAdapters();
+                IReadOnlyList<DxgiAdapterInfo> adapters = adapterCache.GetAdapters();
                 Dictionary<string, double> usageByLuid = new(StringComparer.Ordinal);
                 Dictionary<string, long> memoryByLuid = new(StringComparer.Ordinal);
 
@@ -379,37 +382,15 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
         DateTimeOffset sampledAt,
         long monotonicTimestamp)
     {
-        if (adapters.Count == 0)
-        {
-            return new List<GpuProviderSample>();
-        }
-
-        // DXGI can enumerate duplicate phantom adapters sharing the same PCI HardwareId
-        // where only the primary LUID appears in PDH WDDM counters.
-        var hardwareIdsWithPdh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (DxgiAdapterInfo adapter in adapters)
-        {
-            if (usageByLuid.ContainsKey(adapter.LuidKey) || memoryByLuid.ContainsKey(adapter.LuidKey))
-            {
-                hardwareIdsWithPdh.Add(adapter.HardwarePrefix);
-            }
-        }
-
         var samples = new List<GpuProviderSample>(adapters.Count);
-        int outputIndex = 0;
-        foreach (DxgiAdapterInfo adapter in adapters)
+        for (int index = 0; index < adapters.Count; index++)
         {
-            bool hasPdh = usageByLuid.ContainsKey(adapter.LuidKey) || memoryByLuid.ContainsKey(adapter.LuidKey);
-            if (!hasPdh && hardwareIdsWithPdh.Contains(adapter.HardwarePrefix))
-            {
-                continue;
-            }
-
+            DxgiAdapterInfo adapter = adapters[index];
+            // DXGI's PCI fields describe the model; the LUID identifies the
+            // adapter. Keep distinct LUIDs even when only one has PDH data.
             double? usage = usageByLuid.TryGetValue(adapter.LuidKey, out double engUsage)
                 ? engUsage
-                : memoryByLuid.ContainsKey(adapter.LuidKey)
-                    ? 0d
-                    : null;
+                : null;
             long? usedBytes = memoryByLuid.TryGetValue(adapter.LuidKey, out long memUsed)
                 ? memUsed
                 : null;
@@ -419,7 +400,7 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
 
             samples.Add(new GpuProviderSample(
                 $"wddm:{adapter.LuidKey}",
-                outputIndex++,
+                index,
                 adapter.Name,
                 adapter.Vendor,
                 GpuTelemetrySource.WindowsWddm,
@@ -438,66 +419,53 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
         return samples;
     }
 
-    private static List<DxgiAdapterInfo> EnumerateHardwareAdapters()
+    private static List<DxgiAdapterInfo> EnumerateHardwareAdapters(nint factoryPtr)
     {
         var result = new List<DxgiAdapterInfo>();
-        int hr = CreateDXGIFactory1(in IidDxgiFactory1, out nint factoryPtr);
-        if (hr < 0 || factoryPtr == nint.Zero)
-        {
-            return result;
-        }
+        nint factoryVtbl = Marshal.ReadIntPtr(factoryPtr);
+        var enumAdapters1 = Marshal.GetDelegateForFunctionPointer<EnumAdapters1Fn>(
+            Marshal.ReadIntPtr(factoryVtbl, 12 * IntPtr.Size));
 
-        try
+        for (uint index = 0; ; index++)
         {
-            nint factoryVtbl = Marshal.ReadIntPtr(factoryPtr);
-            var enumAdapters1 = Marshal.GetDelegateForFunctionPointer<EnumAdapters1Fn>(
-                Marshal.ReadIntPtr(factoryVtbl, 12 * IntPtr.Size));
-
-            for (uint index = 0; ; index++)
+            int enumHr = enumAdapters1(factoryPtr, index, out nint adapterPtr);
+            if (enumHr != 0 || adapterPtr == nint.Zero)
             {
-                int enumHr = enumAdapters1(factoryPtr, index, out nint adapterPtr);
-                if (enumHr != 0 || adapterPtr == nint.Zero)
-                {
-                    break;
-                }
-
-                try
-                {
-                    nint adapterVtbl = Marshal.ReadIntPtr(adapterPtr);
-                    var getDesc1 = Marshal.GetDelegateForFunctionPointer<GetDesc1Fn>(
-                        Marshal.ReadIntPtr(adapterVtbl, 10 * IntPtr.Size));
-                    if (getDesc1(adapterPtr, out DxgiAdapterDesc1 desc) < 0)
-                    {
-                        continue;
-                    }
-
-                    if ((desc.Flags & DxgiAdapterFlagSoftware) != 0 ||
-                        desc.VendorId == 0 ||
-                        desc.VendorId == VendorIdMicrosoft)
-                    {
-                        continue;
-                    }
-
-                    string name = string.IsNullOrWhiteSpace(desc.Description)
-                        ? "Graphics adapter"
-                        : desc.Description.Trim();
-                    long dedicatedBytes = (long)Math.Min((ulong)desc.DedicatedVideoMemory, (ulong)long.MaxValue);
-                    result.Add(new DxgiAdapterInfo(
-                        name,
-                        MapVendor(desc.VendorId),
-                        FormatHardwarePrefix(desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision),
-                        FormatLuidKey(desc.AdapterLuidHigh, desc.AdapterLuidLow),
-                        dedicatedBytes));
-                }
-                finally
-                {
-                    Marshal.Release(adapterPtr);
-                }
+                break;
             }
-        }
-        finally
-        {
-            Marshal.Release(factoryPtr);
+
+            try
+            {
+                nint adapterVtbl = Marshal.ReadIntPtr(adapterPtr);
+                var getDesc1 = Marshal.GetDelegateForFunctionPointer<GetDesc1Fn>(
+                    Marshal.ReadIntPtr(adapterVtbl, 10 * IntPtr.Size));
+                if (getDesc1(adapterPtr, out DxgiAdapterDesc1 desc) < 0)
+                {
+                    continue;
+                }
+
+                if ((desc.Flags & DxgiAdapterFlagSoftware) != 0 ||
+                    desc.VendorId == 0 ||
+                    desc.VendorId == VendorIdMicrosoft)
+                {
+                    continue;
+                }
+
+                string name = string.IsNullOrWhiteSpace(desc.Description)
+                    ? "Graphics adapter"
+                    : desc.Description.Trim();
+                long dedicatedBytes = (long)Math.Min((ulong)desc.DedicatedVideoMemory, (ulong)long.MaxValue);
+                result.Add(new DxgiAdapterInfo(
+                    name,
+                    MapVendor(desc.VendorId),
+                    FormatHardwarePrefix(desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision),
+                    FormatLuidKey(desc.AdapterLuidHigh, desc.AdapterLuidLow),
+                    dedicatedBytes));
+            }
+            finally
+            {
+                Marshal.Release(adapterPtr);
+            }
         }
 
         return result;
@@ -509,6 +477,49 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
         string HardwarePrefix,
         string LuidKey,
         long DedicatedVideoMemoryBytes);
+
+    private sealed class DxgiAdapterCache : IDisposable
+    {
+        private nint _factory;
+        private IsCurrentFn? _isCurrent;
+        private IReadOnlyList<DxgiAdapterInfo> _adapters = Array.Empty<DxgiAdapterInfo>();
+
+        internal IReadOnlyList<DxgiAdapterInfo> GetAdapters()
+        {
+            if (_factory != nint.Zero && _isCurrent!(_factory) != 0)
+            {
+                return _adapters;
+            }
+
+            Dispose();
+            if (CreateDXGIFactory1(in IidDxgiFactory1, out nint factory) < 0 || factory == nint.Zero)
+            {
+                return _adapters;
+            }
+
+            // IDXGIFactory1 invalidates its snapshot on adapter topology changes.
+            // Own the factory before reading its vtable so the worker's finally
+            // will release it even if binding or enumeration throws.
+            _factory = factory;
+            nint vtable = Marshal.ReadIntPtr(factory);
+            _isCurrent = Marshal.GetDelegateForFunctionPointer<IsCurrentFn>(
+                Marshal.ReadIntPtr(vtable, 13 * IntPtr.Size));
+            _adapters = EnumerateHardwareAdapters(factory);
+            return _adapters;
+        }
+
+        public void Dispose()
+        {
+            if (_factory != nint.Zero)
+            {
+                Marshal.Release(_factory);
+                _factory = nint.Zero;
+            }
+
+            _isCurrent = null;
+            _adapters = Array.Empty<DxgiAdapterInfo>();
+        }
+    }
 
     private sealed class PdhSession : IDisposable
     {
@@ -530,41 +541,64 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
                 return null;
             }
 
-            if (PdhAddEnglishCounterW(query, @"\GPU Engine(*)\Utilization Percentage", nint.Zero, out nint engineCounter) != 0 ||
-                PdhAddEnglishCounterW(query, @"\GPU Adapter Memory(*)\Dedicated Usage", nint.Zero, out nint memoryCounter) != 0)
+            bool ownsQuery = true;
+            try
             {
-                _ = PdhCloseQuery(query);
-                return null;
-            }
+                nint engineCounter = TryAddCounter(query, @"\GPU Engine(*)\Utilization Percentage");
+                nint memoryCounter = TryAddCounter(query, @"\GPU Adapter Memory(*)\Dedicated Usage");
+                if (engineCounter == nint.Zero && memoryCounter == nint.Zero)
+                {
+                    return null;
+                }
 
-            // Prime the rate-based utilization counter cleanly.
-            _ = PdhCollectQueryData(query);
-            return new PdhSession(query, engineCounter, memoryCounter);
+                // Prime the rate-based utilization counter cleanly.
+                _ = PdhCollectQueryData(query);
+                var session = new PdhSession(query, engineCounter, memoryCounter);
+                ownsQuery = false;
+                return session;
+            }
+            finally
+            {
+                if (ownsQuery)
+                {
+                    _ = PdhCloseQuery(query);
+                }
+            }
         }
+
+        private static nint TryAddCounter(nint query, string path) =>
+            PdhAddEnglishCounterW(query, path, nint.Zero, out nint counter) == 0 ? counter : nint.Zero;
 
         internal bool TryCollect(
             out List<KeyValuePair<string, double>> engineSamples,
             out List<KeyValuePair<string, double>> memorySamples)
         {
-            engineSamples = new List<KeyValuePair<string, double>>();
-            memorySamples = new List<KeyValuePair<string, double>>();
             if (_query == nint.Zero || PdhCollectQueryData(_query) != 0)
             {
+                engineSamples = [];
+                memorySamples = [];
                 return false;
             }
 
-            engineSamples = ReadCounterArray(_gpuEngineCounter);
-            memorySamples = ReadCounterArray(_gpuMemoryCounter);
+            engineSamples = ReadCounterArray(_gpuEngineCounter, PdhFmtDouble);
+            // Dedicated Usage is a byte count, not a percentage. Preserve
+            // values above 100 and bypass any default display scaling.
+            memorySamples = ReadCounterArray(_gpuMemoryCounter, PdhFmtDouble | PdhFmtNoScale | PdhFmtNoCap100);
             return true;
         }
 
-        private static List<KeyValuePair<string, double>> ReadCounterArray(nint counter)
+        private static List<KeyValuePair<string, double>> ReadCounterArray(nint counter, uint format)
         {
             var items = new List<KeyValuePair<string, double>>();
+            if (counter == nint.Zero)
+            {
+                return items;
+            }
+
             uint bufferSize = 0;
             uint itemCount = 0;
-            uint status = PdhGetFormattedCounterArrayW(counter, PdhFmtDouble, ref bufferSize, ref itemCount, nint.Zero);
-            if (status != PdhMoreData || bufferSize == 0 || itemCount == 0)
+            uint status = PdhGetFormattedCounterArrayW(counter, format, ref bufferSize, ref itemCount, nint.Zero);
+            if (status != PdhMoreData || bufferSize == 0 || bufferSize > int.MaxValue)
             {
                 return items;
             }
@@ -572,7 +606,7 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
             nint buffer = Marshal.AllocHGlobal((int)bufferSize);
             try
             {
-                status = PdhGetFormattedCounterArrayW(counter, PdhFmtDouble, ref bufferSize, ref itemCount, buffer);
+                status = PdhGetFormattedCounterArrayW(counter, format, ref bufferSize, ref itemCount, buffer);
                 if (status != 0)
                 {
                     return items;
@@ -617,6 +651,9 @@ internal sealed class WindowsWddmGpuProvider : IGpuTelemetryProvider
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int EnumAdapters1Fn(nint pThis, uint adapter, out nint ppAdapter);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int IsCurrentFn(nint pThis);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int GetDesc1Fn(nint pThis, out DxgiAdapterDesc1 pDesc);

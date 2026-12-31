@@ -29,12 +29,12 @@
 
 ## Download
 
-Get the latest build from [GitHub Releases](https://github.com/Oscar9527/SysMonitor/releases/latest) ([`SHA256SUMS-v1.0.12.txt`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.12/SHA256SUMS-v1.0.12.txt)):
+Get the latest build from [GitHub Releases](https://github.com/Oscar9527/SysMonitor/releases/latest) ([`SHA256SUMS-v1.0.13.txt`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.13/SHA256SUMS-v1.0.13.txt)):
 
 | Edition | Download | Requirements & Notes |
 | :--- | :--- | :--- |
-| **Standalone (Recommended)** | [`SysMonitor-v1.0.12-Standalone.exe`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.12/SysMonitor-v1.0.12-Standalone.exe) | Self-contained single EXE with the .NET 8 runtime bundled |
-| **Light** | [`SysMonitor-v1.0.12-Light.exe`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.12/SysMonitor-v1.0.12-Light.exe) | Smaller framework-dependent EXE; requires x64 .NET 8 Desktop Runtime |
+| **Standalone (Recommended)** | [`SysMonitor-v1.0.13-Standalone.exe`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.13/SysMonitor-v1.0.13-Standalone.exe) | Self-contained single EXE with the .NET 8 runtime bundled |
+| **Light** | [`SysMonitor-v1.0.13-Light.exe`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.13/SysMonitor-v1.0.13-Light.exe) | Smaller framework-dependent EXE; requires x64 .NET 8 Desktop Runtime |
 
 > [!TIP]
 > To upgrade, exit the previous version and run the new EXE. Your settings are stored in `%APPDATA%\SysMonitor\settings.json`.
@@ -75,7 +75,14 @@ Get the latest build from [GitHub Releases](https://github.com/Oscar9527/SysMoni
 
 ---
 
-## What's New in v1.0.12
+## What's New in v1.0.13
+
+- **Game HUD:** Clear the previous game's FPS on target changes, honor temperature toggles and metric ordering in both layouts, and keep other displays' positions when resetting one display.
+- **Sensors and taskbar:** Avoid mixing metrics across similar GPUs or reporting a VRM temperature as the CPU temperature. Temperature-only and power-only views now show the selected value once.
+- **Performance:** Reduce temporary allocations in the frame parser, skip hidden panel updates, and save the panel size once per resize.
+- **Compatibility:** SysMonitor no longer starts RTSS or edits its game profiles automatically. To opt in for a legacy game, disable Game-Safe mode, restart SysMonitor and use HUD settings. Light checks the runtime before stopping an older version.
+
+### Earlier: v1.0.12
 
 - **AMD GPU telemetry in Game-Safe mode**: Added pure user-mode AMD ADLX (`amdadlx64.dll`) and native Windows DXGI + PDH WDDM GPU providers, plus `GPU PPT` / `D3D` fallback improvements in `GpuSensorSelector`.
 - **AMD CPU sensors, boost clocks, and PawnIO setup**: Upgraded `LibreHardwareMonitorLib` to `0.9.6` for newer Ryzen CPUs and signed PawnIO driver support, added a non-intrusive PawnIO setup guide (`winget` / `pawnio.eu`) when missing, fixed dynamic CPU boost clock calculation on AMD, and hardened elevated helper pipe ACLs.

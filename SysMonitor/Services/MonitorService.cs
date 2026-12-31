@@ -18,6 +18,7 @@ public sealed class MonitorService : IMonitorService
 {
     private static long s_nextProducerId;
     private static readonly TimeSpan NetworkRefreshInterval = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan NetworkRetryInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DriveRefreshInterval = TimeSpan.FromSeconds(10);
     private static readonly string[] VirtualAdapterMarkers =
     {
@@ -50,7 +51,10 @@ public sealed class MonitorService : IMonitorService
     private long _networkLastTimestamp;
     private long _networkRefreshTimestamp;
     private long _driveRefreshTimestamp;
-    private int _detailedTelemetryEnabled;
+    private const int CpuClock = 1;
+    private const int MemoryClock = 2;
+    private int _detailedTelemetry;
+    private int _readerReady;
     private bool _disposed;
     private CpuTemperatureSource _cpuTemperatureSource;
 
@@ -66,13 +70,21 @@ public sealed class MonitorService : IMonitorService
 
     public void SetSamplingInterval(TimeSpan interval)
     {
-        if (interval >= TimeSpan.FromMilliseconds(250) && interval <= TimeSpan.FromSeconds(10))
-            Interlocked.Exchange(ref _samplingIntervalTicks, interval.Ticks);
+        if (IsValidInterval(interval) && Interlocked.Exchange(ref _samplingIntervalTicks, interval.Ticks) != interval.Ticks)
+        {
+            WakeSamplingLoop();
+        }
     }
+
+    private static bool IsValidInterval(TimeSpan interval) =>
+        interval >= TimeSpan.FromMilliseconds(250) && interval <= TimeSpan.FromSeconds(10);
 
     /// <summary>Enables clock reads required only by the detailed game HUD.</summary>
     public void SetDetailedTelemetryEnabled(bool enabled) =>
-        Volatile.Write(ref _detailedTelemetryEnabled, enabled ? 1 : 0);
+        SetDetailedTelemetryEnabled(enabled, enabled);
+
+    internal void SetDetailedTelemetryEnabled(bool cpu, bool memory) =>
+        Volatile.Write(ref _detailedTelemetry, (cpu ? CpuClock : 0) | (memory ? MemoryClock : 0));
 
     public MonitorService()
         : this(MonitorOptions.GameSafe)
@@ -98,8 +110,8 @@ public sealed class MonitorService : IMonitorService
             _cpuTemperatureReader.ReaderReady += OnCpuTemperatureReaderReady;
             _cpuTemperatureReader.AvailabilityChanged += OnCpuTemperatureAvailabilityChanged;
         }
-        TimeSpan samplingInterval = options.SamplingInterval is { } interval && interval >= TimeSpan.FromMilliseconds(250)
-            ? interval
+        TimeSpan samplingInterval = IsValidInterval(options.SamplingInterval)
+            ? options.SamplingInterval
             : TimeSpan.FromSeconds(1);
         _samplingIntervalTicks = samplingInterval.Ticks;
         _gpuCoordinator = gpuCoordinator ?? new GpuTelemetryCoordinator(options.EnableLibreHardwareMonitor);
@@ -248,6 +260,8 @@ public sealed class MonitorService : IMonitorService
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            long started = Stopwatch.GetTimestamp();
+            Interlocked.Exchange(ref _readerReady, 0);
             try
             {
                 double cpuUsage = ReadCpuUsage();
@@ -255,9 +269,9 @@ public sealed class MonitorService : IMonitorService
                 // Current CPU clock and the DIMM configuration query are used only
                 // in the detailed HUD. Keeping them off for the normal tray/band
                 // session avoids allocating a WMI provider and native buffers.
-                bool detailedTelemetry = Volatile.Read(ref _detailedTelemetryEnabled) != 0;
-                double? cpuFrequency = detailedTelemetry ? _cpuFrequencyReader.ReadCurrentMhz() : null;
-                double? memoryFrequency = detailedTelemetry ? _memoryFrequencyReader.ReadConfiguredMhz() : null;
+                int detailedTelemetry = Volatile.Read(ref _detailedTelemetry);
+                double? cpuFrequency = (detailedTelemetry & CpuClock) != 0 ? _cpuFrequencyReader.ReadCurrentMhz() : null;
+                double? memoryFrequency = (detailedTelemetry & MemoryClock) != 0 ? _memoryFrequencyReader.ReadConfiguredMhz() : null;
                 (double usage, long used, long total) memory = ReadMemory();
                 (double download, double upload) network = ReadNetwork();
                 RefreshDrivesIfDue();
@@ -302,17 +316,21 @@ public sealed class MonitorService : IMonitorService
                     TimeSpan.FromSeconds(5));
             }
 
-            TimeSpan delay = TimeSpan.FromTicks(Interlocked.Read(ref _samplingIntervalTicks));
-            if (_cpuTemperatureReader is not null &&
-                (_cpuTemperatureReader.OpenInProgress || _cpuTemperatureReader.HelperLaunchInProgress) &&
-                _latest.CpuTemperatureCelsius is null)
-            {
-                delay = TimeSpan.FromMilliseconds(150);
-            }
-
             try
             {
-                await _samplingWakeup.WaitAsync(delay, cancellationToken).ConfigureAwait(false);
+                // Measure start to start. Changing the interval recalculates the
+                // deadline, not an extra sample. Only a ready sensor can wake early.
+                while (Volatile.Read(ref _readerReady) == 0)
+                {
+                    TimeSpan interval = TimeSpan.FromTicks(Interlocked.Read(ref _samplingIntervalTicks));
+                    TimeSpan delay = interval - Stopwatch.GetElapsedTime(started);
+                    if (delay <= TimeSpan.Zero ||
+                        !await _samplingWakeup.WaitAsync(TimeSpan.FromMilliseconds(Math.Ceiling(delay.TotalMilliseconds)),
+                            cancellationToken).ConfigureAwait(false))
+                    {
+                        break;
+                    }
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -322,6 +340,12 @@ public sealed class MonitorService : IMonitorService
     }
 
     private void OnCpuTemperatureReaderReady(object? sender, EventArgs e)
+    {
+        Volatile.Write(ref _readerReady, 1);
+        WakeSamplingLoop();
+    }
+
+    private void WakeSamplingLoop()
     {
         try
         {
@@ -631,7 +655,9 @@ public sealed class MonitorService : IMonitorService
         try
         {
             long now = Stopwatch.GetTimestamp();
-            if (Stopwatch.GetElapsedTime(_networkRefreshTimestamp, now) >= NetworkRefreshInterval)
+            TimeSpan refresh = _networkCounters.Count == 0 || _networkCounters.Exists(
+                static counter => !counter.Baseline.Valid) ? NetworkRetryInterval : NetworkRefreshInterval;
+            if (Stopwatch.GetElapsedTime(_networkRefreshTimestamp, now) >= refresh)
             {
                 RebuildNetworkCounters(preserveExisting: true);
                 _networkRefreshTimestamp = now;
@@ -653,22 +679,14 @@ public sealed class MonitorService : IMonitorService
                     IPv4InterfaceStatistics stats = counter.Interface.GetIPv4Statistics();
                     ulong received = (ulong)Math.Max(0, stats.BytesReceived);
                     ulong sent = (ulong)Math.Max(0, stats.BytesSent);
-                    if (received >= counter.BytesReceived)
-                    {
-                        receivedDelta = SaturatingAdd(receivedDelta, received - counter.BytesReceived);
-                    }
-
-                    if (sent >= counter.BytesSent)
-                    {
-                        sentDelta = SaturatingAdd(sentDelta, sent - counter.BytesSent);
-                    }
-
-                    counter.BytesReceived = received;
-                    counter.BytesSent = sent;
+                    var delta = counter.Baseline.Observe(received, sent);
+                    receivedDelta = SaturatingAdd(receivedDelta, delta.Received);
+                    sentDelta = SaturatingAdd(sentDelta, delta.Sent);
                 }
                 catch
                 {
-                    // One disappearing interface must not invalidate the other counters.
+                    // Never divide bytes from several missed polls by one interval.
+                    counter.Baseline = default;
                 }
             }
 
@@ -837,17 +855,32 @@ public sealed class MonitorService : IMonitorService
     private static ulong SaturatingAdd(ulong left, ulong right) =>
         ulong.MaxValue - left < right ? ulong.MaxValue : left + right;
 
+    internal struct NetworkByteBaseline
+    {
+        private ulong _received;
+        private ulong _sent;
+        internal bool Valid { get; private set; }
+
+        internal (ulong Received, ulong Sent) Observe(ulong received, ulong sent)
+        {
+            ulong down = Valid && received >= _received ? received - _received : 0;
+            ulong up = Valid && sent >= _sent ? sent - _sent : 0;
+            _received = received;
+            _sent = sent;
+            Valid = true;
+            return (down, up);
+        }
+    }
+
     private sealed class NetworkCounter
     {
         internal NetworkCounter(NetworkInterface networkInterface, ulong bytesReceived, ulong bytesSent)
         {
             Interface = networkInterface;
-            BytesReceived = bytesReceived;
-            BytesSent = bytesSent;
+            Baseline.Observe(bytesReceived, bytesSent);
         }
 
         internal NetworkInterface Interface { get; set; }
-        internal ulong BytesReceived { get; set; }
-        internal ulong BytesSent { get; set; }
+        internal NetworkByteBaseline Baseline;
     }
 }

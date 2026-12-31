@@ -81,21 +81,22 @@
 
 ## 下载与运行
 
-前往 [GitHub Releases](https://github.com/Oscar9527/SysMonitor/releases/tag/v1.0.12) 下载最新正式版 **v1.0.12**（提供 [`SHA256SUMS-v1.0.12.txt`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.12/SHA256SUMS-v1.0.12.txt) 校验文件）：
+前往 [GitHub Releases](https://github.com/Oscar9527/SysMonitor/releases/tag/v1.0.13) 下载最新正式版 **v1.0.13**（提供 [`SHA256SUMS-v1.0.13.txt`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.13/SHA256SUMS-v1.0.13.txt) 校验文件）：
 
 | 发行版本 | 下载文件 | 运行要求与说明 |
 | :--- | :--- | :--- |
-| **独立免安装单文件版（推荐）** | [`SysMonitor-v1.0.12-Standalone.exe`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.12/SysMonitor-v1.0.12-Standalone.exe) | 内置完整 .NET 运行时，双击即开即用，无需安装任何前置依赖 |
-| **轻量单文件版** | [`SysMonitor-v1.0.12-Light.exe`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.12/SysMonitor-v1.0.12-Light.exe) | 体积更小，需 x64 .NET 8 Desktop Runtime；缺失时自动提示并可一键打开微软官方下载 |
+| **独立免安装单文件版（推荐）** | [`SysMonitor-v1.0.13-Standalone.exe`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.13/SysMonitor-v1.0.13-Standalone.exe) | 内置完整 .NET 运行时，双击即开即用，无需安装任何前置依赖 |
+| **轻量单文件版** | [`SysMonitor-v1.0.13-Light.exe`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.13/SysMonitor-v1.0.13-Light.exe) | 体积更小，需 x64 .NET 8 Desktop Runtime；缺失时自动提示并可一键打开微软官方下载 |
 
 > [!TIP]
 > 升级版本时，先退出正在运行的旧版本再启动新 EXE 即可；用户配置保存在 `%APPDATA%\SysMonitor\settings.json`。
 
 <details>
-<summary><b>历史版本归档（v1.0.1 – v1.0.11）</b></summary>
+<summary><b>历史版本归档（v1.0.1 – v1.0.12）</b></summary>
 
 | 版本 | 发布说明与特性 | 独立版下载 (Standalone) | 轻量版下载 (Light) |
 | :--- | :--- | :--- | :--- |
+| **v1.0.12** | [Release](https://github.com/Oscar9527/SysMonitor/releases/tag/v1.0.12) · 补充 AMD 显卡监控、Ryzen 温度读取与 PawnIO 安装引导 | [`Standalone`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.12/SysMonitor-v1.0.12-Standalone.exe) | [`Light`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.12/SysMonitor-v1.0.12-Light.exe) |
 | **v1.0.11** | [Release](https://github.com/Oscar9527/SysMonitor/releases/tag/v1.0.11) · 全新圆角矩形应用/托盘图标与项目主页排版优化 | [`Standalone`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.11/SysMonitor-v1.0.11-Standalone.exe) | [`Light`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.11/SysMonitor-v1.0.11-Light.exe) |
 | **v1.0.10** | [Release](https://github.com/Oscar9527/SysMonitor/releases/tag/v1.0.10) · Telegram Day/Night 界面重构、全面稳定性修复与 125% DPI 裁切修正 | [`Standalone`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.10/SysMonitor-v1.0.10-Standalone.exe) | [`Light`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.10/SysMonitor-v1.0.10-Light.exe) |
 | **v1.0.9** | [Release](https://github.com/Oscar9527/SysMonitor/releases/tag/v1.0.9) · 任务栏监控条异常消失自动恢复、慢速探测防打断、兼容任务栏自动隐藏 | [`Standalone`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.9/SysMonitor-v1.0.9-Standalone.exe) | [`Light`](https://github.com/Oscar9527/SysMonitor/releases/download/v1.0.9/SysMonitor-v1.0.9-Light.exe) |
@@ -114,7 +115,7 @@
 
 ## 快速上手
 
-1. 下载 `SysMonitor-v1.0.12-Standalone.exe` 并双击运行。
+1. 下载 `SysMonitor-v1.0.13-Standalone.exe` 并双击运行。
 2. 任务栏右侧将自动出现实时监控条，并在系统托盘生成图标。
 3. **点击监控条**：在正上方弹出圆角详情面板。
 4. **游戏浮层 HUD**：游戏内随时按下 `Ctrl+Shift+F10` 开启/隐藏实时监控。
@@ -129,6 +130,13 @@
 ---
 
 ## 更新日志
+
+### v1.0.13
+
+- **游戏 HUD**：切换游戏时清除旧帧率，修复关闭后浮窗残留、横排忽略温度开关、显存项目顺序丢失等问题。重置位置只影响当前显示器。
+- **传感器与任务栏**：避免将显卡、供电温度当作 CPU 温度，减少多显卡之间的数据混用。只显示功耗或温度时，监控条不再重复或混入其他指标。
+- **资源占用**：减少帧数据解析时的临时内存分配，隐藏详情页后暂停界面更新，调整窗口大小后只保存一次。
+- **兼容性**：不再自动启动 RTSS 或改写其游戏配置。旧游戏如需单独配置，可在关闭安全保护模式并重启后，到 HUD 设置中手动开启。Light 版会在尝试关闭旧版前检查运行环境。
 
 ### v1.0.12
 

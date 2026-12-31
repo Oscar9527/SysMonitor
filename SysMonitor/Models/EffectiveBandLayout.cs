@@ -94,8 +94,8 @@ public sealed record EffectiveBandLayout(
         if (visibility.Upload) active.Add(BandMetric.Upload);
         if (visibility.SystemDisk && !compact) active.Add(BandMetric.SystemDisk);
 
-        double cpuExtra = (visibility.CpuTemperature && visibility.CpuPower) ? (compact ? 20 : 26) : 0;
-        double gpuExtra = (visibility.GpuTemperature && visibility.GpuPower) ? (compact ? 20 : 26) : 0;
+        double cpuExtra = (visibility.CpuUsage && visibility.CpuTemperature && visibility.CpuPower) ? (compact ? 20 : 26) : 0;
+        double gpuExtra = (visibility.GpuUsage && visibility.GpuTemperature && visibility.GpuPower) ? (compact ? 20 : 26) : 0;
         double memExtra = (visibility.MemoryUsage && visibility.MemoryUsedCapacity) ? (compact ? 14 : 18) : 0;
 
         IReadOnlyDictionary<BandMetric, double> widths =

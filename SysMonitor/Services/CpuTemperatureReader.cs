@@ -171,12 +171,13 @@ internal sealed class CpuTemperatureReader : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_running)
+            if (_running)
             {
-                _running = true;
-                _lifecycleGeneration++;
+                return;
             }
 
+            _running = true;
+            ResetOpenStateLocked();
             TryScheduleOpenLocked();
         }
     }
@@ -185,18 +186,27 @@ internal sealed class CpuTemperatureReader : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed || !_running)
+            if (_disposed || !_running || _helperLaunchInProgress)
             {
                 return;
             }
 
-            _nextRetryTimestamp = 0;
-            _motherboardFallbackAttempted = false;
-            _helperLaunchAttempted = false;
-            _consecutiveNoSensorReads = 0;
+            ResetOpenStateLocked();
+            StopHelperLocked();
             CloseLocked();
             TryScheduleOpenLocked();
         }
+    }
+
+    private void ResetOpenStateLocked()
+    {
+        // An in-flight LHM open must close before its replacement starts.
+        _lifecycleGeneration++;
+        _nextRetryTimestamp = 0;
+        _motherboardFallbackAttempted = false;
+        _helperLaunchAttempted = false;
+        _consecutiveNoSensorReads = 0;
+        _availability = CpuTemperatureAvailability.Unknown;
     }
 
     internal double? Read() => ReadTelemetry().Temperature;
@@ -517,11 +527,11 @@ internal sealed class CpuTemperatureReader : IDisposable
                         continue;
                     }
 
-                    int priority = GetCpuPowerPriority(sensorName);
-                    powerCandidates.Add(new PowerCandidate(
-                        $"{hardware.Name} / {sensorName}",
-                        power,
-                        priority));
+                    if (GetCpuPowerPriority(sensorName) is int priority)
+                    {
+                        powerCandidates.Add(new PowerCandidate(
+                            $"{hardware.Name} / {sensorName}", power, priority));
+                    }
                 }
             }
         }
@@ -534,6 +544,13 @@ internal sealed class CpuTemperatureReader : IDisposable
 
     internal static int? GetTemperatureSensorPriority(HardwareType hardwareType, string sensorName)
     {
+        if (IsNonCpuSensor(sensorName) ||
+            sensorName.Contains("TjMax", StringComparison.OrdinalIgnoreCase) ||
+            sensorName.Contains("Tj Max", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
         int priority = GetSensorPriority(sensorName);
         if (hardwareType == HardwareType.Cpu)
         {
@@ -570,8 +587,25 @@ internal sealed class CpuTemperatureReader : IDisposable
         return 3;
     }
 
-    private static int GetCpuPowerPriority(string sensorName)
+    private static bool IsNonCpuSensor(string name) =>
+        name.Contains("GPU", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("Graphics", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("DRAM", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("Memory", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("VRM", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("MOSFET", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("PCH", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("Chipset", StringComparison.OrdinalIgnoreCase);
+
+    internal static int? GetCpuPowerPriority(string sensorName)
     {
+        if (IsNonCpuSensor(sensorName) ||
+            sensorName.Contains("Uncore", StringComparison.OrdinalIgnoreCase) ||
+            sensorName.Contains("Limit", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
         if (sensorName.Contains("Package", StringComparison.OrdinalIgnoreCase))
         {
             return 0;
@@ -593,7 +627,7 @@ internal sealed class CpuTemperatureReader : IDisposable
             return 3;
         }
 
-        return 4;
+        return null;
     }
 
     private static bool IsCpuTemperatureName(string name) =>
@@ -735,7 +769,8 @@ internal sealed class CpuTemperatureReader : IDisposable
     private static NamedPipeServerStream CreateHelperPipeServer(string pipeName)
     {
         var security = new PipeSecurity();
-        SecurityIdentifier? currentUser = WindowsIdentity.GetCurrent().User;
+        using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+        SecurityIdentifier? currentUser = identity.User;
         if (currentUser is not null)
         {
             security.AddAccessRule(new PipeAccessRule(

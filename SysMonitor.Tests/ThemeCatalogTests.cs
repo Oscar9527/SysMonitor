@@ -146,10 +146,18 @@ public sealed class ThemeCatalogTests
             return;
         }
 
-        var catalog = new ThemeCatalogService(temp.Themes, new Version(1, 3, 0));
-        await catalog.InitializeAsync();
+        try
+        {
+            var catalog = new ThemeCatalogService(temp.Themes, new Version(1, 3, 0));
+            await catalog.InitializeAsync();
 
-        Assert.False(catalog.TryResolve("linked", out _));
+            Assert.False(catalog.TryResolve("linked", out _));
+        }
+        finally
+        {
+            // Remove the directory link while its sibling target still exists.
+            Directory.Delete(link, recursive: false);
+        }
     }
 
     [Fact]

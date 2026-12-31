@@ -22,7 +22,8 @@ internal static class PresentMonCsvParser
     internal static bool TryParseFrame(
         string line,
         int targetProcessId,
-        out PresentMonFrame frame)
+        out PresentMonFrame frame,
+        bool includeApplication = true)
     {
         frame = default;
         if (targetProcessId <= 0 || line.Length == 0 || line.Length > MaximumLineLength)
@@ -30,26 +31,27 @@ internal static class PresentMonCsvParser
             return false;
         }
 
-        string anchor = $",{targetProcessId.ToString(CultureInfo.InvariantCulture)},0x";
-        int anchorIndex = line.LastIndexOf(anchor, StringComparison.Ordinal);
-        if (anchorIndex <= 0)
-        {
-            return false;
-        }
-
-        string application = line[..anchorIndex];
-        string[] fields = line[(anchorIndex + 1)..].Split(',');
-        if (fields.Length != 9 ||
-            !int.TryParse(fields[0], NumberStyles.None, CultureInfo.InvariantCulture, out int processId) ||
+        // Work backwards from the swap chain: the application name may contain commas.
+        // The live collector needs no application string or array of per-column strings.
+        ReadOnlySpan<char> row = line;
+        int address = row.LastIndexOf(",0x", StringComparison.Ordinal);
+        if (address <= 0) return false;
+        int anchor = row[..address].LastIndexOf(',');
+        if (anchor <= 0) return false;
+        ReadOnlySpan<char> data = row[(anchor + 1)..];
+        Span<Range> columns = stackalloc Range[10];
+        if (data.Split(columns, ',') != 9 ||
+            data[0] == '0' ||
+            !int.TryParse(data[columns[0]], NumberStyles.None, CultureInfo.InvariantCulture, out int processId) ||
             processId != targetProcessId ||
-            !TryParseHexAddress(fields[1], out ulong swapChainAddress) ||
-            !IsExpectedRuntime(fields[2]) ||
-            !int.TryParse(fields[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out _) ||
-            !int.TryParse(fields[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out _) ||
-            !IsExpectedDropped(fields[5]) ||
-            !TryNonNegativeFinite(fields[6], out double timeInSeconds) ||
-            !TryNonNegativeFinite(fields[7], out _) ||
-            !TryNonNegativeFinite(fields[8], out double millisecondsBetweenPresents))
+            !TryParseHexAddress(data[columns[1]], out ulong swapChainAddress) ||
+            !IsExpectedRuntime(data[columns[2]]) ||
+            !int.TryParse(data[columns[3]], NumberStyles.Integer, CultureInfo.InvariantCulture, out _) ||
+            !int.TryParse(data[columns[4]], NumberStyles.Integer, CultureInfo.InvariantCulture, out _) ||
+            !IsExpectedDropped(data[columns[5]]) ||
+            !TryNonNegativeFinite(data[columns[6]], out double timeInSeconds) ||
+            !TryNonNegativeFinite(data[columns[7]], out _) ||
+            !TryNonNegativeFinite(data[columns[8]], out double millisecondsBetweenPresents))
         {
             return false;
         }
@@ -59,25 +61,25 @@ internal static class PresentMonCsvParser
             swapChainAddress,
             timeInSeconds,
             millisecondsBetweenPresents,
-            application);
+            includeApplication ? line[..anchor] : string.Empty);
         return true;
     }
 
-    private static bool TryParseHexAddress(string value, out ulong address)
+    private static bool TryParseHexAddress(ReadOnlySpan<char> value, out ulong address)
     {
         address = 0;
         return value.Length > 2 &&
                value.StartsWith("0x", StringComparison.Ordinal) &&
-               ulong.TryParse(value.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out address);
+               ulong.TryParse(value[2..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out address);
     }
 
-    private static bool IsExpectedRuntime(string value) =>
+    private static bool IsExpectedRuntime(ReadOnlySpan<char> value) =>
         value is "DXGI" or "D3D9" or "Other";
 
-    private static bool IsExpectedDropped(string value) =>
+    private static bool IsExpectedDropped(ReadOnlySpan<char> value) =>
         value is "0" or "1" or "NA";
 
-    private static bool TryNonNegativeFinite(string value, out double result) =>
+    private static bool TryNonNegativeFinite(ReadOnlySpan<char> value, out double result) =>
         double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out result) &&
         double.IsFinite(result) &&
         result >= 0d;

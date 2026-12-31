@@ -54,6 +54,24 @@ internal static class SysMonitorLauncher
 
     private static int Run(string[] args)
     {
+        if (!HasRequiredWindowsDesktopRuntime())
+        {
+            DialogResult download = MessageBox.Show(
+                "这是轻量版，需要 Microsoft .NET 8 Desktop Runtime（x64）才能运行。\n\n" +
+                "点击“是”将打开微软官方安装程序下载。安装完成后，请再次运行 SysMonitor。\n\n" +
+                "如果不想安装 .NET，请点击“否”，改用名称带 Standalone 的独立版；独立版已内置运行环境。",
+                "SysMonitor Light 需要 .NET 8",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information,
+                MessageBoxDefaultButton.Button1);
+            if (download == DialogResult.Yes)
+            {
+                OpenRuntimeDownloadPage();
+            }
+
+            return 2;
+        }
+
         string runtimeDirectory = GetRuntimeDirectory();
         if (!TryStopExistingRuntimeProcesses(
                 runtimeDirectory,
@@ -81,24 +99,6 @@ internal static class SysMonitorLauncher
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
             return 1;
-        }
-
-        if (!HasRequiredWindowsDesktopRuntime())
-        {
-            DialogResult download = MessageBox.Show(
-                "这是轻量版，需要 Microsoft .NET 8 Desktop Runtime（x64）才能运行。\n\n" +
-                "点击“是”将打开微软官方安装程序下载。安装完成后，请再次运行 SysMonitor。\n\n" +
-                "如果不想安装 .NET，请点击“否”，改用名称带 Standalone 的独立版；独立版已内置运行环境。",
-                "SysMonitor Light 需要 .NET 8",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Information,
-                MessageBoxDefaultButton.Button1);
-            if (download == DialogResult.Yes)
-            {
-                OpenRuntimeDownloadPage();
-            }
-
-            return 2;
         }
 
         try
@@ -148,24 +148,25 @@ internal static class SysMonitorLauncher
         error = null;
         string normalizedRuntimeDirectory = Path.GetFullPath(runtimeDirectory)
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        int currentProcessId;
-        using (Process currentProcess = Process.GetCurrentProcess())
+        using Process currentProcess = Process.GetCurrentProcess();
+        int sessionId = currentProcess.SessionId;
+        Process[] processes = Process.GetProcesses();
+        try
         {
-            currentProcessId = currentProcess.Id;
-        }
-
-        foreach (Process process in Process.GetProcesses())
-        {
-            using (process)
+            foreach (Process process in processes)
             {
-                if (process.Id == currentProcessId)
-                {
-                    continue;
-                }
-
                 string? processPath;
                 try
                 {
+                    // The activation and exit events are session-local. Avoid
+                    // opening every process's main module, especially other sessions.
+                    if (process.Id == currentProcess.Id ||
+                        !process.ProcessName.StartsWith("SysMonitor.Core.", StringComparison.OrdinalIgnoreCase) ||
+                        process.SessionId != sessionId)
+                    {
+                        continue;
+                    }
+
                     processPath = process.MainModule?.FileName;
                 }
                 catch
@@ -207,6 +208,7 @@ internal static class SysMonitorLauncher
 
                 try
                 {
+                    if (process.HasExited) continue;
                     RequestExistingCoreExit();
                     if (!process.WaitForExit(5000))
                     {
@@ -220,9 +222,13 @@ internal static class SysMonitorLauncher
                     return false;
                 }
             }
-        }
 
-        return true;
+            return true;
+        }
+        finally
+        {
+            foreach (Process process in processes) process.Dispose();
+        }
     }
 
     private static void RequestExistingCoreExit()
@@ -394,36 +400,6 @@ internal static class SysMonitorLauncher
                     candidateRoots.Add(sharedHostPath!);
                 }
 
-                using RegistryKey? runtimeKey = installedKey?.OpenSubKey(
-                    @"sharedfx\Microsoft.WindowsDesktop.App");
-                if (runtimeKey is not null)
-                {
-                    IEnumerable<string> registeredVersions = runtimeKey
-                        .GetValueNames()
-                        .Where(name => !string.IsNullOrWhiteSpace(name) &&
-                            (runtimeKey.GetValue(name) is not int flag || flag != 0))
-                        .Concat(runtimeKey.GetSubKeyNames());
-                    foreach (string versionName in registeredVersions)
-                    {
-                        if (!IsNet8Version(versionName))
-                        {
-                            continue;
-                        }
-
-                        if (installLocation is not string rootLocation ||
-                            string.IsNullOrWhiteSpace(rootLocation) ||
-                            HasValidDesktopRuntimeDirectory(
-                                Path.Combine(
-                                    rootLocation,
-                                    "shared",
-                                    "Microsoft.WindowsDesktop.App",
-                                    versionName),
-                                rootLocation))
-                        {
-                            return true;
-                        }
-                    }
-                }
             }
             catch
             {
@@ -498,29 +474,29 @@ internal static class SysMonitorLauncher
             return false;
         }
 
-        string trimmed = raw!.Trim();
-        int dash = trimmed.IndexOf('-');
-        string numeric = dash >= 0 ? trimmed.Substring(0, dash) : trimmed;
-        return Version.TryParse(numeric, out Version? version) && version.Major == 8;
+        return Version.TryParse(raw!.Trim(), out Version? version) &&
+            version.Major == 8 && version.Minor == 0 && version.Build >= 0;
     }
 
     private static bool HasValidDesktopRuntimeDirectory(string versionDirectory, string dotnetRoot)
     {
         try
         {
-            if (!Directory.Exists(versionDirectory) ||
-                !File.Exists(Path.Combine(versionDirectory, "Microsoft.WindowsDesktop.App.deps.json")))
+            if (!File.Exists(Path.Combine(versionDirectory, "Microsoft.WindowsDesktop.App.deps.json")) ||
+                !File.Exists(Path.Combine(versionDirectory, "PresentationFramework.dll")) ||
+                !File.Exists(Path.Combine(versionDirectory, "System.Windows.Forms.dll")) ||
+                !IsX64PortableExecutable(Path.Combine(dotnetRoot, "dotnet.exe")))
             {
                 return false;
             }
 
-            string dotnetHost = Path.Combine(dotnetRoot, "dotnet.exe");
-            if (File.Exists(dotnetHost))
-            {
-                return IsX64PortableExecutable(dotnetHost);
-            }
-
-            return true;
+            // A stale registration or an incomplete desktop pack alone cannot run WPF.
+            Version desktop = Version.Parse(Path.GetFileName(versionDirectory));
+            string coreRoot = Path.Combine(dotnetRoot, "shared", "Microsoft.NETCore.App");
+            return Directory.Exists(coreRoot) && Directory.EnumerateDirectories(coreRoot).Any(path =>
+                IsNet8Version(Path.GetFileName(path)) &&
+                Version.Parse(Path.GetFileName(path)) >= desktop &&
+                IsX64PortableExecutable(Path.Combine(path, "coreclr.dll")));
         }
         catch
         {

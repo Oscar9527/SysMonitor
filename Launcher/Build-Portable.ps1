@@ -76,14 +76,16 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Move-Item -LiteralPath (Join-Path $publishDirectory 'SysMonitor.exe') `
     -Destination $corePath -Force
 
-$sdkLine = dotnet --list-sdks | Select-Object -Last 1
-if ($sdkLine -notmatch '^(\S+)\s+\[(.+)\]$')
+# Native output in Windows PowerShell can replace non-ASCII path characters
+# with '?'. Only read the selected version from dotnet; keep paths in Unicode.
+$sdkVersion = dotnet --version
+if ($LASTEXITCODE -ne 0 -or $sdkVersion -notmatch '^\d+\.\d+\.\d+')
 {
-    throw "Unable to locate the active .NET SDK: $sdkLine"
+    throw "Unable to locate the active .NET SDK: $sdkVersion"
 }
 
-$sdkVersion = $Matches[1]
-$sdkRoot = $Matches[2]
+$dotnetPath = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
+$sdkRoot = Join-Path (Split-Path -Parent $dotnetPath) 'sdk'
 $sdkComparableVersion = ($sdkVersion -split '-', 2)[0]
 if ([version]$sdkComparableVersion -lt [version]'8.0.100')
 {
